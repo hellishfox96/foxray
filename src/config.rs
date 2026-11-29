@@ -52,6 +52,7 @@ pub struct Settings {
     /// Удалённый рабочий стол (RDP) мимо VPN — см. `REMOTE_PROCESSES`.
     #[serde(default = "yes")]
     pub remote_direct: bool,
+    pub vpn_only_apps: Vec<String>,
     /// Дополнительные подсети в обход туннеля (например, рабочий VPN).
     pub extra_bypass: Vec<String>,
     /// DNS через VPN (DoH).
@@ -89,6 +90,7 @@ impl Default for Settings {
         Self {
             lan_bypass: true,
             remote_direct: true,
+            vpn_only_apps: Vec::new(),
             extra_bypass: Vec::new(),
             remote_dns: "1.1.1.1".into(),
             tun_name: "foxray".into(),
@@ -150,6 +152,35 @@ pub fn build(profile: &Profile, s: &Settings, user_rules: &Rules) -> (Value, Vec
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
     ];
+    let app_match = if s.vpn_only_apps.is_empty() {
+        None
+    } else if cfg!(windows) {
+        Some(json!({ "process_path_regex": s.vpn_only_apps.iter().map(|path| {
+            let mut pattern = String::from("(?i)^");
+            for ch in path.chars() {
+                if r"\.+*?()|[]{}^$".contains(ch) {
+                    pattern.push('\\');
+                }
+                pattern.push(ch);
+            }
+            pattern.push('$');
+            pattern
+        }).collect::<Vec<_>>() }))
+    } else {
+        Some(json!({ "process_path": s.vpn_only_apps }))
+    };
+    if let Some(mut app_rule) = app_match.clone() {
+        for blocked in compiled.route.iter().filter(|rule| rule["action"] == "reject") {
+            let mut condition = blocked.as_object().unwrap().clone();
+            condition.remove("action");
+            rules.push(json!({
+                "type": "logical", "mode": "and", "rules": [&app_rule, condition],
+                "action": "reject"
+            }));
+        }
+        app_rule["outbound"] = json!("proxy");
+        rules.push(app_rule);
+    }
     if s.lan_bypass {
         rules.push(json!({ "ip_is_private": true, "outbound": "direct" }));
     }
@@ -221,10 +252,30 @@ pub fn build(profile: &Profile, s: &Settings, user_rules: &Rules) -> (Value, Vec
         Some(ip) => json!({ "type": "udp", "tag": "dns-local", "server": ip.to_string() }),
         None => json!({ "type": "local", "tag": "dns-local" }),
     };
+    let mut dns_servers = vec![remote_server, local_server];
+    if let Some(mut app_rule) = app_match {
+        let mut app_dns_rules = Vec::new();
+        for blocked in dns_rules.iter().filter(|rule| rule["action"] == "predefined") {
+            let mut condition = blocked.as_object().unwrap().clone();
+            condition.remove("action");
+            condition.remove("rcode");
+            app_dns_rules.push(json!({
+                "type": "logical", "mode": "and", "rules": [&app_rule, condition],
+                "action": "predefined", "rcode": "NXDOMAIN"
+            }));
+        }
+        app_rule["server"] = json!("dns-vpn-only");
+        app_dns_rules.push(app_rule);
+        dns_rules.splice(..0, app_dns_rules);
+        dns_servers.push(json!({
+            "type": "https", "tag": "dns-vpn-only", "server": s.remote_dns, "detour": "proxy"
+        }));
+    }
+
     let mut cfg = json!({
         "log": { "level": s.log_level, "timestamp": true },
         "dns": {
-            "servers": [ remote_server, local_server ],
+            "servers": dns_servers,
             "rules": dns_rules,
             "final": dns_final,
             "strategy": if s.ipv6 { "prefer_ipv4" } else { "ipv4_only" },

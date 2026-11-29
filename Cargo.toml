@@ -1,6 +1,6 @@
 [package]
 name = "foxray"
-version = "0.6.8"
+version = "0.6.9"
 edition = "2021"
 description = "Свой VPN-клиент поверх sing-box (VLESS+Reality, Hysteria2, TUN)"
 # Отсюда Foxray берёт обновления (выпуски на GitHub).
@@ -24,6 +24,8 @@ slint = { version = "1.18", features = ["unstable-winit-030"] }
 arboard = { version = "3", default-features = false }
 tray-icon = "0.26"
 ureq = "2"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "socks"] }
+getrandom = "0.4"
 # распаковка сборки zapret
 zip = { version = "2", default-features = false, features = ["deflate"] }
 base64 = "0.22"
@@ -45,5 +47,9 @@ flate2 = "1"
 tar = { version = "0.4", default-features = false }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_Security"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+socket2 = "0.6"
+tempfile = "3"
+webpki-roots = "1"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Shell", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_UI_HiDpi", "Win32_Graphics_Gdi", "Win32_System_Console", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_Security", "Win32_NetworkManagement_WindowsFilteringPlatform", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_System_Rpc"] }
 windows = { version = "0.58", features = ["Win32_Foundation", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_Shell_PropertiesSystem", "Win32_Storage_EnhancedStorage", "Win32_System_Variant"] }

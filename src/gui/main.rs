@@ -6,27 +6,31 @@ mod edit;
 mod jumplist;
 mod single;
 mod conns;
+mod network_info;
 mod tray;
 mod upd;
 mod zap;
+mod vpn_apps;
 #[cfg(windows)]
 mod win_frame;
 
 use foxray::link::{Profile, Proto, Security};
+use foxray::journal::{self, Journal, Kind as LogKind};
+use foxray::restart_guard::RestartGuard;
 use foxray::rules::{describe, parse_entry, Action, Entry, RuleList};
 use foxray::runner::{human_bytes, human_speed, Event, Runner};
 use foxray::store::{self, AppSettings, Store};
 use foxray::subs::{self, Subscription};
-use foxray::{build_config, geo, net, parse_many, sys, Rules, Settings};
+use foxray::{build_config, geo, net, parse_many, server_probe, sys, Rules, Settings};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
-const MAX_LOG_LINES: usize = 300;
 const HIST_LEN: usize = 40;
 
 #[derive(Clone)]
@@ -42,20 +46,28 @@ struct App {
     profiles: Vec<Profile>,
     settings: AppSettings,
     runner: Option<Runner>,
+    restart_guard: Option<RestartGuard>,
+    vpn_apps: vpn_apps::State,
+    network_check: Option<network_info::Check>,
+    resolved_server: (String, Vec<std::net::IpAddr>),
     /// Номер текущего запуска — события от старых запусков игнорируем.
     run_id: u64,
     conn_state: i32,
     /// Строка состояния для трея.
     status: String,
     connected_at: Option<Instant>,
+    last_repaint: Option<Instant>,
     down_hist: VecDeque<u64>,
     up_hist: VecDeque<u64>,
-    log: VecDeque<String>,
+    log: Journal,
     rules: Rules,
     list_sel: Option<usize>,
-    processes: Vec<String>,
+    list_draft: Option<RuleList>,
+    processes: Vec<(String, String)>,
+    process_picker_generation: u64,
     process_filter: String,
-    pings: HashMap<String, Ping>,
+    pings: HashMap<u64, Ping>,
+    pings_running: HashSet<u64>,
     sub_info: HashMap<String, String>,
     search: String,
     collapsed: HashSet<String>,
@@ -63,7 +75,6 @@ struct App {
     tray: Option<tray::Tray>,
     has_tray: bool,
     edit: Option<edit::EditState>,
-    last_tab: i32,
     /// Пользователь хочет быть подключённым (для автоповтора при обрыве).
     want_connected: bool,
     retry: u32,
@@ -72,8 +83,7 @@ struct App {
     set_status: HashMap<String, String>,
     /// Поиск в окне выбора набора.
     set_filter: String,
-    last_ping_all: Option<Instant>,
-    last_home_ping: Option<Instant>,
+    last_home_ping: Option<(u64, Instant)>,
     apply_timer: Timer,
     toast_timer: Timer,
     /// Zapret: winws, подбор стратегии, скачивание.
@@ -94,12 +104,20 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--pick-app-file") {
+        std::process::exit(vpn_apps::file_dialog_main());
+    }
     // Запомнить путь к себе до любых переименований (обновление).
     foxray::update::remember_exe();
     // Linux: помощник zapret с правами root (запускается самим Foxray через pkexec).
     #[cfg(target_os = "linux")]
     if std::env::args().nth(1).as_deref() == Some("--zapret-helper") {
         std::process::exit(foxray::nfq::helper_main());
+    }
+    #[cfg(target_os = "linux")]
+    if std::env::args().nth(1).as_deref() == Some("--rule-restart-guard") {
+        std::process::exit(foxray::restart_guard::helper_main());
     }
     // Linux: права sing-box на TUN и правило DNS — под pkexec, одним паролем.
     #[cfg(target_os = "linux")]
@@ -175,11 +193,11 @@ fn main() -> Result<(), slint::PlatformError> {
     if settings.selected.map_or(true, |s| s >= profiles.len()) {
         settings.selected = if profiles.is_empty() { None } else { Some(0) };
     }
-    let mut log = VecDeque::new();
+    let mut log = Journal::default();
     let rules_path = store.rules_path();
     let rules = if rules_path.exists() {
         Rules::load(&rules_path.to_string_lossy()).unwrap_or_else(|e| {
-            log.push_back(format!("foxray: не удалось прочитать rules.json — {e}"));
+            log.system(LogKind::Error, "Правила", format!("Не удалось прочитать rules.json — {e}"));
             Rules::default()
         })
     } else {
@@ -199,18 +217,26 @@ fn main() -> Result<(), slint::PlatformError> {
             profiles,
             settings,
             runner: None,
+            restart_guard: None,
+            vpn_apps: Default::default(),
+            network_check: None,
+            resolved_server: Default::default(),
             run_id: 0,
             conn_state: 0,
             status: "Отключено".into(),
             connected_at: None,
+            last_repaint: None,
             down_hist: VecDeque::new(),
             up_hist: VecDeque::new(),
             log,
             rules,
             list_sel: None,
+            list_draft: None,
             processes: Vec::new(),
+            process_picker_generation: 0,
             process_filter: String::new(),
             pings: HashMap::new(),
+            pings_running: HashSet::new(),
             sub_info: HashMap::new(),
             search: String::new(),
             collapsed: HashSet::new(),
@@ -218,13 +244,11 @@ fn main() -> Result<(), slint::PlatformError> {
             tray: None,
             has_tray: false,
             edit: None,
-            last_tab: -1,
             want_connected: false,
             retry: 0,
             retry_timer: Timer::default(),
             set_status: HashMap::new(),
             set_filter: String::new(),
-            last_ping_all: None,
             last_home_ping: None,
             apply_timer: Timer::default(),
             toast_timer: Timer::default(),
@@ -234,7 +258,7 @@ fn main() -> Result<(), slint::PlatformError> {
         })
     });
 
-    ui.set_version(format!("Foxray {}", env!("CARGO_PKG_VERSION")).into());
+    ui.set_version(format!("Foxray {}", foxray::BUILD_VERSION).into());
     refresh_settings(&ui);
     refresh_servers(&ui);
     refresh_rules(&ui);
@@ -261,7 +285,7 @@ fn main() -> Result<(), slint::PlatformError> {
                 .unwrap_or_default();
             let _ = slint::invoke_from_event_loop(move || {
                 if let Some(ui) = weak.upgrade() {
-                    ui.set_version(format!("Foxray {} · sing-box {v}", env!("CARGO_PKG_VERSION")).into());
+                    ui.set_version(format!("Foxray {} · sing-box {v}", foxray::BUILD_VERSION).into());
                 }
             });
         });
@@ -298,6 +322,7 @@ fn main() -> Result<(), slint::PlatformError> {
     setup_servers(&ui);
     setup_editor(&ui);
     setup_rules(&ui);
+    vpn_apps::setup(&ui);
     setup_settings(&ui);
     zap::setup(&ui);
     conns::setup(&ui);
@@ -331,19 +356,33 @@ fn main() -> Result<(), slint::PlatformError> {
         let w = ui.as_weak();
         clock.start(TimerMode::Repeated, Duration::from_secs(1), move || {
             let Some(ui) = w.upgrade() else { return };
-            if let Some(t) = with_app(|app| app.connected_at) {
-                let s = t.elapsed().as_secs();
-                ui.set_uptime(format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60).into());
+            if ui.get_tab() == 0 && window_visible(&ui) && refresh_uptime(&ui) {
+                if with_app(|app| app.last_repaint.is_none_or(|t| t.elapsed() >= Duration::from_secs(60))) {
+                    repaint_window(&ui);
+                } else {
+                    ui.window().request_redraw();
+                }
             }
-            auto_ping(&ui);
+            auto_ping_home(&ui);
             zap::tick(&ui);
+            if ui.get_tab() == 3 && ui.get_settings_view() == 1 && with_app(|app| app.log.dirty) {
+                refresh_log(&ui);
+            }
         });
     }
 
     if !(start_minimized && has_tray) {
         ui.show()?;
         if start_minimized {
-            ui.window().set_minimized(true); // автозапуск без трея — свёрнутым в панель задач
+            use slint::winit_030::WinitWindowAccessor;
+            let weak = ui.as_weak();
+            slint::spawn_local(async move {
+                let Some(ui) = weak.upgrade() else { return };
+                if ui.window().winit_window().await.is_ok() {
+                    let _ = style_window(&ui);
+                    minimize_window(&ui);
+                }
+            }).map_err(|error| error.to_string())?;
         }
     }
     // Меню на кнопке в панели задач (правый клик).
@@ -393,22 +432,26 @@ fn main() -> Result<(), slint::PlatformError> {
         });
     }
 
-    if with_app(|app| app.settings.connect_on_start && app.settings.selected.is_some()) && singbox.is_some() {
+    if with_app(|app| app.settings.connect_on_start && app.settings.selected.and_then(|i| app.profiles.get(i)).is_some()) && singbox.is_some() {
         if start_minimized {
             // Автозапуск с Windows: сеть может быть ещё не готова — ждём до минуты.
             wait_network_then_connect(&ui);
         } else {
             connect(&ui);
         }
+    } else {
+        network_info::start(&ui);
     }
     if with_app(|app| !app.settings.subscriptions.is_empty()) {
         update_subs(&ui, None);
     }
 
-    slint::run_event_loop_until_quit()?;
+    let result = slint::run_event_loop_until_quit();
 
     // Выход — гасим sing-box и убираем иконку.
+    network_info::cancel();
     zap::stop_all();
+    vpn_apps::tunnel_stopped(&ui);
     let runner = with_app(|app| {
         app.tray = None;
         app.runner.take()
@@ -416,7 +459,9 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(r) = runner {
         r.stop();
     }
-    Ok(())
+    vpn_apps::shutdown();
+    drop(with_app(|app| app.restart_guard.take()));
+    result
 }
 
 fn show_toast(ui: &AppWindow, text: impl Into<SharedString>) {
@@ -436,7 +481,17 @@ fn show_toast(ui: &AppWindow, text: impl Into<SharedString>) {
 // =====================================================================
 
 fn setup_window(ui: &AppWindow) {
-    use slint::winit_030::WinitWindowAccessor;
+    use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+
+    let w = ui.as_weak();
+    ui.window().on_winit_window_event(move |_, event| {
+        if matches!(event, WindowEvent::Focused(true) | WindowEvent::Occluded(false))
+            || matches!(event, WindowEvent::Resized(size) if size.width > 0 && size.height > 0)
+        {
+            let _ = w.upgrade_in_event_loop(|ui| repaint_window(&ui));
+        }
+        EventResult::Propagate
+    });
 
     let w = ui.as_weak();
     ui.on_start_drag(move || {
@@ -460,7 +515,9 @@ fn setup_window(ui: &AppWindow) {
     });
 
     let w = ui.as_weak();
-    ui.on_minimize(move || w.unwrap().window().set_minimized(true));
+    ui.on_minimize(move || {
+        let _ = w.upgrade_in_event_loop(|ui| minimize_window(&ui));
+    });
 
     let w = ui.as_weak();
     ui.on_close_window(move || close_window(&w.unwrap()));
@@ -500,8 +557,65 @@ fn close_window(ui: &AppWindow) {
             let _ = slint::quit_event_loop();
         }
         // В панель задач (или трея нет — например, его не поддерживает рабочий стол).
-        _ => ui.window().set_minimized(true),
+        _ => minimize_window(ui),
     }
+}
+
+fn minimize_window(ui: &AppWindow) {
+    if is_wayland(ui) {
+        // Композитор вправе проигнорировать запрос xdg_toplevel.set_minimized.
+        if with_app(|app| app.has_tray) && ui.hide().is_ok() {
+            return;
+        }
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|window| window.set_minimized(true));
+        return;
+    }
+    ui.window().set_minimized(true);
+}
+
+fn is_wayland(ui: &AppWindow) -> bool {
+    use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use slint::winit_030::WinitWindowAccessor;
+    ui.window()
+        .with_winit_window(|window| {
+            window.window_handle().is_ok_and(|handle| matches!(handle.as_raw(), RawWindowHandle::Wayland(_)))
+        })
+        .unwrap_or(false)
+}
+
+fn window_visible(ui: &AppWindow) -> bool {
+    ui.window().is_visible() && !ui.window().is_minimized()
+}
+
+fn refresh_uptime(ui: &AppWindow) -> bool {
+    let Some(connected_at) = with_app(|app| app.connected_at) else { return false };
+    let s = connected_at.elapsed().as_secs();
+    let uptime = format!("{:02}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60);
+    if uptime == ui.get_uptime().as_str() {
+        return false;
+    }
+    ui.set_uptime(uptime.into());
+    true
+}
+
+fn repaint_window(ui: &AppWindow) {
+    if !window_visible(ui) {
+        return;
+    }
+    refresh_uptime(ui);
+    let repaint = with_app(|app| {
+        if app.last_repaint.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            return false;
+        }
+        app.last_repaint = Some(Instant::now());
+        true
+    });
+    // Запрос кадра сам по себе оставляет неизменившиеся области в кэше рендерера.
+    if repaint {
+        ui.set_repaint_background(!ui.get_repaint_background());
+    }
+    ui.window().request_redraw();
 }
 
 /// Трей поддерживается в Windows и Linux.
@@ -546,8 +660,8 @@ fn style_window(ui: &AppWindow) -> bool {
         use slint::winit_030::winit::platform::windows::{CornerPreference, WindowExtWindows};
         use slint::winit_030::WinitWindowAccessor;
         let Some(hwnd) = native_hwnd(ui) else { return false };
-        // 380×720 — размер окна, 26 — высота полосы, 48 — две кнопки по 22 + отступ 4 справа (app.slint).
-        unsafe { win_frame::install(hwnd as _, 380, 720, 26, 48) };
+        // 26 — высота полосы, 48 — две кнопки по 22 + отступ 4 справа (app.slint).
+        unsafe { win_frame::install(hwnd as _, ui.get_frame_width(), ui.get_frame_height(), 26, 48) };
         ui.window().with_winit_window(|win| win.set_corner_preference(CornerPreference::Round));
         true
     }
@@ -567,13 +681,27 @@ fn tray_notify(text: &str) -> Option<()> {
 // =====================================================================
 
 fn setup_home(ui: &AppWindow) {
+    ui.on_check_network({
+        let w = ui.as_weak();
+        move || network_info::start(&w.unwrap())
+    });
     let w = ui.as_weak();
     ui.on_toggle_connection(move || toggle(&w.unwrap()));
 
     let w = ui.as_weak();
     ui.on_set_mode(move |i| {
         let ui = w.unwrap();
-        with_app(|app| app.rules.final_action = if i == 1 { Action::Direct } else { Action::Proxy });
+        let action = if i == 1 { Action::Direct } else { Action::Proxy };
+        let changed = with_app(|app| {
+            if app.rules.final_action == action {
+                return false;
+            }
+            app.rules.final_action = action;
+            true
+        });
+        if !changed {
+            return;
+        }
         ui.set_final_action(i);
         rules_changed(&ui, true);
     });
@@ -586,10 +714,11 @@ fn setup_home(ui: &AppWindow) {
         let i = with_app(|app| {
             let i = app.rules.lists.iter().position(|l| l.action == Action::Zapret);
             app.list_sel = i;
+            app.list_draft = None;
             i
         });
         if i.is_some() {
-            ui.set_editing_list_name(false);
+            ui.set_list_name("".into());
             refresh_rules(&ui);
             ui.set_list_from_home(false);
             ui.set_rules_view(1);
@@ -600,12 +729,8 @@ fn setup_home(ui: &AppWindow) {
         let ui = w.unwrap();
         match target {
             0 => {
-                let direct = with_app(|app| {
-                    app.rules.final_action = if app.rules.final_action == Action::Direct { Action::Proxy } else { Action::Direct };
-                    app.rules.final_action == Action::Direct
-                });
-                ui.set_final_action(if direct { 1 } else { 0 });
-                rules_changed(&ui, true);
+                let direct = with_app(|app| app.rules.final_action != Action::Direct);
+                ui.invoke_set_mode(if direct { 1 } else { 0 });
                 show_toast(&ui, if direct { "Остальное — напрямую" } else { "Остальное — через VPN" });
             }
             // Строка zapret — сразу список «Через zapret» в правилах («назад» вернёт на главную).
@@ -613,10 +738,11 @@ fn setup_home(ui: &AppWindow) {
                 let i = with_app(|app| {
                     let i = app.rules.lists.iter().position(|l| l.action == Action::Zapret);
                     app.list_sel = i;
+                    app.list_draft = None;
                     i
                 });
                 if i.is_some() {
-                    ui.set_editing_list_name(false);
+                    ui.set_list_name("".into());
                     refresh_rules(&ui);
                     ui.set_list_from_home(true);
                     ui.set_rules_view(1);
@@ -624,6 +750,7 @@ fn setup_home(ui: &AppWindow) {
                 }
             }
             _ => {
+                ui.invoke_close_rule_editor();
                 ui.set_rules_view(0);
                 ui.set_tab(2);
             }
@@ -702,7 +829,8 @@ fn refresh_home(ui: &AppWindow) {
                 ui.set_has_server(true);
                 ui.set_cur_name(p.name.clone().into());
                 ui.set_cur_tag(tag_for(&p.name).into());
-                let ping = match app.pings.get(&ping_key(p)) {
+                let key = ping_key(p);
+                let ping = match app.pings.get(&key) {
                     Some(Ping::Ok(ms)) => format!("{ms} мс"),
                     Some(Ping::Fail) => "нет ответа".into(),
                     _ => String::new(),
@@ -827,12 +955,12 @@ fn refresh_routes(ui: &AppWindow) {
             target,
         };
         let mut rows = Vec::new();
-        // Всё остальное: нажатие меняет режим.
+        // Маршрут по умолчанию: нажатие меняет режим.
         rows.push(match (on, all_vpn) {
-            (true, true) => row("Всё остальное".into(), &info(0), "VPN", 0, 0),
-            (true, false) => row("Всё остальное".into(), &info(0), "напрямую", 2, 0),
-            (false, true) => row("Всё остальное".into(), "", "напрямую", 4, 0),
-            (false, false) => row("Всё остальное".into(), "", "напрямую", 2, 0),
+            (true, true) => row("Маршрут по умолчанию".into(), &info(0), "VPN", 0, 0),
+            (true, false) => row("Маршрут по умолчанию".into(), &info(0), "напрямую", 2, 0),
+            (false, true) => row("Маршрут по умолчанию".into(), "", "напрямую", 4, 0),
+            (false, false) => row("Маршрут по умолчанию".into(), "", "напрямую", 2, 0),
         });
         if let Some((title, sub, running)) = zap {
             let sub = if sub.is_empty() && on { info(1) } else { sub };
@@ -1084,7 +1212,7 @@ fn read_clipboard() -> String {
 
 fn toggle(ui: &AppWindow) {
     // Идёт ожидание повтора — нажатие означает «хватит».
-    if with_app(|app| app.runner.is_some() || app.want_connected) {
+    if with_app(|app| app.runner.is_some() || app.want_connected || app.restart_guard.is_some()) {
         disconnect(ui);
     } else {
         with_app(|app| app.retry = 0); // ручное включение — попытки заново
@@ -1169,75 +1297,87 @@ fn add_links(ui: &AppWindow, text: &str) {
     }
 }
 
-/// Раз в секунду: пингуем, пока открыта вкладка «Серверы» (каждые 45 с)
-/// и текущий сервер на «Главной» при подключении (раз в минуту). Только при видимом окне.
-fn auto_ping(ui: &AppWindow) {
-    let tab = ui.get_tab();
-    let visible = ui.window().is_visible() && !ui.window().is_minimized();
-    let (entered, all_due, home_due) = with_app(|app| {
-        let entered = tab != app.last_tab;
-        app.last_tab = tab;
-        let due = |t: Option<Instant>, secs| t.map_or(true, |t| t.elapsed() >= Duration::from_secs(secs));
-        (entered, due(app.last_ping_all, 45), due(app.last_home_ping, 60))
-    });
-    if !visible {
+/// На «Главной» обновляем результат текущего сервера, когда замеру уже минута.
+fn auto_ping_home(ui: &AppWindow) {
+    if ui.get_tab() != 0 || !window_visible(ui) || ui.get_state() != 2 {
         return;
     }
-    if tab == 1 && ui.get_servers_view() == 0 && (entered || all_due) {
-        // При возврате на вкладку не чаще раза в 10 с.
-        let recent = with_app(|app| app.last_ping_all.map_or(false, |t| t.elapsed() < Duration::from_secs(10)));
-        if !recent || all_due {
-            ping_all(ui);
-        }
-    }
-    if tab == 0 && (entered || home_due) && with_app(|app| app.conn_state == 2) {
-        let target = with_app(|app| {
-            app.last_home_ping = Some(Instant::now());
-            app.settings.selected.and_then(|i| app.profiles.get(i)).cloned()
+    let target = with_app(|app| {
+        let profile = app.settings.selected.and_then(|i| app.profiles.get(i))?;
+        let key = ping_key(profile);
+        let fresh = app.last_home_ping.is_some_and(|(saved, at)| {
+            saved == key && at.elapsed() < Duration::from_secs(60)
         });
-        if let Some(p) = target {
-            ping_profiles(ui, vec![(ping_key(&p), p)]);
-        }
+        (!fresh && !app.pings_running.contains(&key)).then(|| profile.clone())
+    });
+    if let Some(profile) = target {
+        probe_servers(ui, vec![profile]);
     }
 }
 
-fn ping_key(p: &Profile) -> String {
-    format!("{}:{}", p.server, p.port)
+fn ping_key(p: &Profile) -> u64 {
+    let mut hash = DefaultHasher::new();
+    foxray::config::outbound(p).to_string().hash(&mut hash);
+    hash.finish()
 }
 
 fn ping_all(ui: &AppWindow) {
-    let targets: Vec<(String, Profile)> = with_app(|app| {
-        app.last_ping_all = Some(Instant::now());
-        let mut seen = HashSet::new();
-        app.profiles.iter().filter(|p| seen.insert(ping_key(p))).map(|p| (ping_key(p), p.clone())).collect()
-    });
-    ping_profiles(ui, targets);
+    probe_servers(ui, with_app(|app| app.profiles.clone()));
 }
 
-fn ping_profiles(ui: &AppWindow, targets: Vec<(String, Profile)>) {
-    with_app(|app| {
-        for (k, _) in &targets {
+fn probe_servers(ui: &AppWindow, requested: Vec<Profile>) {
+    let (singbox, keys, profiles) = with_app(|app| {
+        let mut keys = Vec::new();
+        let mut profiles = Vec::new();
+        for profile in requested {
+            let key = ping_key(&profile);
+            if !app.pings_running.insert(key) {
+                continue;
+            }
             // Пока идёт повторная проверка — показываем прошлый результат, без мигания «…».
-            app.pings.entry(k.clone()).or_insert(Ping::Running);
+            app.pings.entry(key).or_insert(Ping::Running);
+            keys.push(key);
+            profiles.push(profile);
         }
+        (store::singbox_path(&app.store.dir), keys, profiles)
     });
+    if profiles.is_empty() {
+        return;
+    }
+    ui.set_servers_pinging(true);
     refresh_servers(ui);
-    for (key, profile) in targets {
-        let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let res = match net::ping(&profile) {
-                Ok(ms) => Ping::Ok(ms),
-                Err(_) => Ping::Fail,
-            };
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.pings.insert(key, res));
-                if let Some(ui) = weak.upgrade() {
-                    refresh_servers(&ui);
-                    refresh_home(&ui);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let result = match singbox {
+            Some(singbox) => server_probe::batch(&singbox, &profiles, |index, delay| {
+                let key = keys[index];
+                let _ = weak.upgrade_in_event_loop(move |ui| finish_ping(&ui, key, delay));
+            }),
+            None => Err(format!("Не найден {}", store::SINGBOX_EXE)),
+        };
+        if let Err(error) = result {
+            let _ = weak.upgrade_in_event_loop(move |ui| {
+                with_app(|app| app.log.system(LogKind::Warning, "Серверы", error));
+                for key in keys {
+                    finish_ping(&ui, key, None);
                 }
             });
-        });
-    }
+        }
+    });
+}
+
+fn finish_ping(ui: &AppWindow, key: u64, delay: Option<u32>) {
+    let running = with_app(|app| {
+        app.pings_running.remove(&key);
+        app.pings.insert(key, delay.map_or(Ping::Fail, Ping::Ok));
+        if app.settings.selected.and_then(|i| app.profiles.get(i)).is_some_and(|p| ping_key(p) == key) {
+            app.last_home_ping = Some((key, Instant::now()));
+        }
+        !app.pings_running.is_empty()
+    });
+    ui.set_servers_pinging(running);
+    refresh_servers(ui);
+    refresh_home(ui);
 }
 
 /// Список с группами: «Мои» и по подпискам.
@@ -1451,14 +1591,15 @@ fn save_all(app: &App) {
 
 /// state: 0 выкл, 1 подключение, 2 подключено, 3 ошибка. detail — подробность/текст ошибки.
 fn set_conn(ui: &AppWindow, state: i32, detail: Option<String>) {
-    update_jumplist(state == 1 || state == 2);
-    let (lan, server) = with_app(|app| {
+    let (lan, server, guarded) = with_app(|app| {
         (
             app.settings.lan_bypass,
             app.settings.selected.and_then(|i| app.profiles.get(i)).map(|p| p.name.clone()).unwrap_or_default(),
+            app.restart_guard.is_some(),
         )
     });
-    let (title, sub, tray_text) = match state {
+    update_jumplist(state == 1 || state == 2 || guarded);
+    let (title, mut sub, tray_text) = match state {
         2 => (
             "Подключено".to_string(),
             if lan { "TUN · локальная сеть напрямую" } else { "TUN · весь трафик через туннель" }.to_string(),
@@ -1475,12 +1616,27 @@ fn set_conn(ui: &AppWindow, state: i32, detail: Option<String>) {
         }
         _ => ("Отключено".into(), "всё идёт напрямую".into(), "отключено".into()),
     };
+    if guarded {
+        if !sub.is_empty() {
+            sub.push_str(" · ");
+        }
+        sub.push_str("Сеть заблокирована");
+    }
+    let network_changed = ui.get_state() != state || ui.get_restart_guard_active() != guarded;
     ui.set_state(state);
+    ui.set_restart_guard_active(guarded);
+    if network_changed {
+        network_info::reset(ui);
+    }
+    network_info::refresh_internal_ip(ui);
     ui.set_status_title(title.into());
-    ui.set_status_sub(sub.into());
+    ui.set_status_sub(sub.clone().into());
     with_app(|app| {
         app.conn_state = state;
         app.status = tray_text;
+        if state == 3 {
+            app.log.system(LogKind::Error, "VPN", sub);
+        }
         if state == 2 {
             app.connected_at.get_or_insert_with(Instant::now);
         } else {
@@ -1492,9 +1648,21 @@ fn set_conn(ui: &AppWindow, state: i32, detail: Option<String>) {
     }
     refresh_routes(ui);
     refresh_tray();
+    if network_changed && matches!(state, 0 | 2) {
+        network_info::start(ui);
+    }
 }
 
 fn connect(ui: &AppWindow) {
+    connect_impl(ui, false);
+}
+
+fn connect_impl(ui: &AppWindow, apply_rules: bool) {
+    let (arm_guard, guarded) = with_app(|app| {
+        let guarded = app.restart_guard.is_some();
+        (cfg!(any(windows, target_os = "linux")) && apply_rules && app.runner.is_some() && !guarded, guarded)
+    });
+    let protected_restart = arm_guard || guarded;
     // Zapret включён — его домены и Discord идут «напрямую», к zapret.
     let zap_list = zap::routing_list();
     let prepared = with_app(|app| -> Result<_, String> {
@@ -1512,15 +1680,23 @@ fn connect(ui: &AppWindow) {
                 Err(e) => push_log(app, format!("foxray: rules.json не прочитан — {e}")),
             }
         }
-        let settings = Settings {
+        let mut settings = Settings {
             lan_bypass: app.settings.lan_bypass,
             remote_direct: app.settings.remote_direct,
+            vpn_only_apps: app.settings.vpn_only_apps.clone(),
             rule_set_dir: Some(app.store.dir.join("rulesets")),
-            server_ips: foxray::config::resolve_server(&profile.server, profile.port),
+            server_ips: if guarded {
+                // Системный DNS в этот момент тоже заблокирован.
+                let (host, ips) = &app.resolved_server;
+                if *host == profile.server { ips.clone() } else { Vec::new() }
+            } else {
+                foxray::config::resolve_server(&profile.server, profile.port)
+            },
             custom_dns: app.settings.custom_dns.then(|| app.settings.dns_address.clone()),
             local_dns: foxray::config::linux_upstream_dns(),
             ..Default::default()
         };
+        settings.log_level = "info".into(); // Идентификаторы процессов для журнала соединений.
         let rules = match &zap_list {
             Some(l) => {
                 let mut r = app.rules.clone();
@@ -1533,32 +1709,56 @@ fn connect(ui: &AppWindow) {
         for e in errors {
             push_log(app, format!("foxray: пропущено в списках — {e}"));
         }
-        let config_path = app.store.config_path();
+        Ok((singbox, app.store.config_path(), settings, profile.server, cfg))
+    }).and_then(|(singbox, config_path, settings, server, cfg)| {
         std::fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap())
             .map_err(|e| format!("Не удалось записать config.json: {e}"))?;
-
-        app.run_id += 1;
-        // Адреса сервера — чтобы zapret не трогал соединение с VPN.
-        let mut ips = settings.server_ips.clone();
-        if let Ok(ip) = profile.server.parse::<std::net::IpAddr>() {
-            ips.push(ip);
-        }
-        Ok((singbox, config_path, settings.api_port, app.run_id, ips))
+        let guard = if arm_guard {
+            Some(RestartGuard::start().map_err(|e| format!("Защита при переподключении: {e}"))?)
+        } else {
+            None
+        };
+        Ok((singbox, config_path, settings, server, guard))
     });
     refresh_rules(ui);
     refresh_home(ui);
 
-    let (singbox, config_path, api_port, run_id, server_ips) = match prepared {
+    let (singbox, config_path, settings, server, guard) = match prepared {
         Ok(x) => x,
         Err(e) => {
+            if apply_rules {
+                with_app(|app| app.log.system(LogKind::Error, "Правила", e.clone()));
+                refresh_log(ui);
+                show_toast(ui, e);
+                return;
+            }
             with_app(|app| app.want_connected = false);
             return set_conn(ui, 3, Some(e));
         }
     };
-    with_app(|app| {
+    network_info::reset(ui);
+    if let Some(guard) = guard {
+        with_app(|app| {
+            app.restart_guard = Some(guard);
+            app.log.system(LogKind::System, "Защита VPN", "Исходящий трафик приостановлен для применения правил".into());
+        });
+    }
+    if apply_rules {
+        stop_connection(ui);
+    }
+    let run_id = with_app(|app| {
         app.want_connected = true;
         app.retry_timer.stop();
+        app.resolved_server = (server.clone(), settings.server_ips.clone());
+        app.log.begin_run();
+        app.run_id += 1;
+        app.run_id
     });
+    let api_port = settings.api_port;
+    let mut server_ips = settings.server_ips;
+    if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        server_ips.push(ip);
+    }
     zap::set_server_ips(ui, server_ips);
 
     // Linux: sing-box нужно право управлять сетью (TUN), а systemd-resolved — разрешение
@@ -1582,7 +1782,8 @@ fn connect(ui: &AppWindow) {
     }
 
     let weak = ui.as_weak();
-    let result = Runner::start(&singbox, &config_path, api_port, move |ev| {
+    let enforce_startup_timeout = protected_restart || vpn_apps::needs_tunnel_confirmation();
+    let result = Runner::start_confirmed(&singbox, &config_path, api_port, enforce_startup_timeout, move |ev| {
         on_runner_event(weak.clone(), run_id, ev);
     });
     match result {
@@ -1593,12 +1794,40 @@ fn connect(ui: &AppWindow) {
             });
             reset_speed(ui);
             set_conn(ui, 1, None);
+            if apply_rules && !protected_restart {
+                show_toast(ui, "Правила применены");
+            }
         }
-        Err(e) => set_conn(ui, 3, Some(format!("Не удалось запустить sing-box: {e}"))),
+        Err(e) => {
+            let error = format!("Не удалось запустить sing-box: {e}");
+            if protected_restart {
+                schedule_retry(ui, error);
+            } else {
+                set_conn(ui, 3, Some(error));
+            }
+        }
     }
 }
 
 fn disconnect(ui: &AppWindow) {
+    network_info::reset(ui);
+    stop_connection(ui);
+    release_restart_guard("Временная блокировка снята вручную");
+    set_conn(ui, 0, None);
+}
+
+fn release_restart_guard(message: &str) -> bool {
+    let guard = with_app(|app| app.restart_guard.take());
+    if guard.is_none() {
+        return false;
+    }
+    drop(guard);
+    with_app(|app| app.log.system(LogKind::System, "Защита VPN", message.into()));
+    true
+}
+
+fn stop_connection(ui: &AppWindow) {
+    vpn_apps::tunnel_stopped(ui);
     let runner = with_app(|app| {
         app.run_id += 1; // события старого запуска больше не интересны
         app.apply_timer.stop();
@@ -1612,12 +1841,10 @@ fn disconnect(ui: &AppWindow) {
         r.stop();
     }
     reset_speed(ui);
-    set_conn(ui, 0, None);
 }
 
 fn reconnect(ui: &AppWindow) {
-    disconnect(ui);
-    connect(ui);
+    connect_impl(ui, true);
 }
 
 thread_local! {
@@ -1652,26 +1879,36 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
         let Some(ui) = weak.upgrade() else { return };
         let current = with_app(|app| app.run_id == run_id);
         match ev {
-            Event::Log(line) if is_log_noise(&line) => {}
-            Event::Log(line) => {
-                with_app(|app| push_log(app, line));
-                refresh_log(&ui);
-            }
             _ if !current => {}
+            Event::Log(line) if is_log_noise(&line) => {}
+            Event::Log(line) => with_app(|app| app.log.singbox(&line)),
             Event::Started => {
+                vpn_apps::tunnel_started(&ui);
+                let was_guarded = release_restart_guard("Туннель запущен, временная блокировка снята");
                 with_app(|app| app.retry = 0);
                 set_conn(&ui, 2, None);
+                if was_guarded {
+                    show_toast(&ui, "Правила применены");
+                }
             }
             Event::Traffic { up, down } => on_traffic(&ui, up, down),
             Event::Stats { down_total, up_total, conns, list } => {
+                let zap = conns::ZapMatch::current();
                 ui.set_totals(format!("{} / {}", human_bytes(down_total), human_bytes(up_total)).into());
                 ui.set_down_total(human_bytes(down_total).into());
                 ui.set_up_total(human_bytes(up_total).into());
                 ui.set_conns(conns_text(conns).into());
-                with_app(|app| app.conns.home = list);
+                with_app(|app| {
+                    app.log.snapshot(&list, |conn| {
+                        let (_, route) = zap.classify(conn);
+                        if route == "?" { "Маршрут неизвестен".into() } else { format!("Маршрут · {route}") }
+                    });
+                    app.conns.home = list;
+                });
                 refresh_routes(&ui);
             }
             Event::Stopped(err) => {
+                vpn_apps::tunnel_stopped(&ui);
                 with_app(|app| app.runner = None);
                 reset_speed(&ui);
                 match err {
@@ -1698,16 +1935,15 @@ fn schedule_retry(ui: &AppWindow, err: String) {
         return set_conn(ui, 3, Some(err));
     };
     let delay = DELAYS[n as usize - 1];
-    with_app(|app| push_log(app, format!("foxray: обрыв ({err}), повтор {n}/{} через {delay} с", DELAYS.len())));
+    with_app(|app| app.log.system(LogKind::Warning, "VPN",
+        format!("Обрыв ({err}), повтор {n}/{} через {delay} с", DELAYS.len())));
     set_conn(ui, 1, Some(format!("Обрыв — повтор {n} из {} через {delay} с", DELAYS.len())));
     let weak = ui.as_weak();
     with_app(|app| {
         app.retry_timer.start(TimerMode::SingleShot, Duration::from_secs(delay), move || {
             if let Some(ui) = weak.upgrade() {
                 if with_app(|app| app.want_connected && app.runner.is_none()) {
-                    let retry = with_app(|app| app.retry);
                     connect(&ui);
-                    with_app(|app| app.retry = retry); // connect() не сбрасывает счётчик попыток
                 }
             }
         });
@@ -1716,8 +1952,12 @@ fn schedule_retry(ui: &AppWindow, err: String) {
 
 /// Автозапуск: ждём, пока сервер станет доступен (сеть поднялась), но не больше минуты.
 fn wait_network_then_connect(ui: &AppWindow) {
-    let target = with_app(|app| app.settings.selected.and_then(|i| app.profiles.get(i)).cloned());
-    let Some(p) = target else { return };
+    let target = with_app(|app| {
+        let profile = app.settings.selected.and_then(|i| app.profiles.get(i)).cloned()?;
+        app.want_connected = true;
+        Some((profile, app.run_id))
+    });
+    let Some((p, run_id)) = target else { return };
     set_conn(ui, 1, Some("Жду сеть…".into()));
     let weak = ui.as_weak();
     std::thread::spawn(move || {
@@ -1730,7 +1970,7 @@ fn wait_network_then_connect(ui: &AppWindow) {
         }
         let _ = slint::invoke_from_event_loop(move || {
             if let Some(ui) = weak.upgrade() {
-                if with_app(|app| app.runner.is_none()) {
+                if with_app(|app| app.want_connected && app.run_id == run_id && app.runner.is_none()) {
                     connect(&ui);
                 }
             }
@@ -1738,22 +1978,50 @@ fn wait_network_then_connect(ui: &AppWindow) {
     });
 }
 
-/// Обычный разрыв соединения программой или сайтом — sing-box пишет это как ERROR,
-/// но к работе VPN отношения не имеет. В журнал не пускаем.
 fn is_log_noise(line: &str) -> bool {
-    line.contains("connection: connection upload closed") || line.contains("connection: connection download closed")
+    let closed = line.contains("connection: connection upload closed")
+        || line.contains("connection: connection download closed");
+    closed && ["reset by peer", "forcibly closed", "broken pipe", "use of closed network connection"]
+        .iter().any(|reason| line.contains(reason))
 }
 
 fn push_log(app: &mut App, line: String) {
-    app.log.push_back(line);
-    while app.log.len() > MAX_LOG_LINES {
-        app.log.pop_front();
-    }
+    let (source, message) = if let Some(message) = line.strip_prefix("zapret: ") {
+        ("Zapret", message)
+    } else {
+        ("Foxray", line.strip_prefix("foxray: ").unwrap_or(&line))
+    };
+    app.log.system(LogKind::System, source, message.into());
 }
 
 fn refresh_log(ui: &AppWindow) {
-    let text = with_app(|app| app.log.iter().cloned().collect::<Vec<_>>().join("\n"));
-    ui.set_log_text(text.into());
+    let grouped = ui.get_log_grouped();
+    let rows = with_app(|app| {
+        app.log.dirty = false;
+        let entries = app.log.visible(ui.get_log_filter(), &ui.get_log_query(), grouped);
+        let mut previous = None;
+        entries.into_iter().map(|entry| {
+            let group = journal::group(entry);
+            let header = if grouped && previous != Some(group) { group } else { "" };
+            previous = Some(group);
+            let subtitle = if entry.endpoint.is_empty() {
+                group.to_string()
+            } else {
+                format!("{group} · {}", entry.endpoint)
+            };
+            LogRow {
+                id: entry.id.to_string().into(),
+                header: header.into(),
+                title: entry.title.clone().into(),
+                subtitle: subtitle.into(),
+                time: entry.time.clone().into(),
+                kind: match entry.kind { LogKind::System => 0, LogKind::Route => 1, LogKind::Warning => 2, LogKind::Error => 3 },
+                label: entry.kind.label().into(),
+                details: entry.details.clone().into(),
+            }
+        }).collect::<Vec<_>>()
+    });
+    ui.set_log_rows(ModelRc::new(VecModel::from(rows)));
 }
 
 /// Частые ошибки — по-человечески.
@@ -1967,7 +2235,7 @@ fn apply_sub_result(ui: &AppWindow, sub: &Subscription, res: Result<subs::Fetche
                 format!("Подписка {name}: {n} {}", plural(n, "сервер", "сервера", "серверов"))
             }
             Err(e) => {
-                push_log(app, format!("foxray: подписка {} — {e}", sub.name));
+                app.log.system(LogKind::Error, "Подписки", format!("{} — {e}", sub.name));
                 app.sub_info.insert(sub.url.clone(), format!("не обновилась: {e}"));
                 format!("Подписка {}: ошибка", sub.name)
             }
@@ -2100,9 +2368,15 @@ fn refresh_rules(ui: &AppWindow) {
         ui.set_rule_cards(ModelRc::new(VecModel::from(base)));
         ui.set_rule_cards_own(ModelRc::new(VecModel::from(own)));
         ui.set_list_sel(app.list_sel.map(|s| s as i32).unwrap_or(-1));
-        match app.list_sel.and_then(|i| app.rules.lists.get(i)) {
+        ui.set_list_draft(app.list_draft.is_some());
+        ui.set_list_can_save(app.list_draft.as_ref().is_some_and(|l| {
+            !l.name.trim().is_empty() && !l.entries.is_empty()
+        }));
+        match editor_list(app) {
             Some(l) => {
-                ui.set_list_name(l.name.clone().into());
+                if ui.get_list_name().trim() != l.name {
+                    ui.set_list_name(l.name.clone().into());
+                }
                 ui.set_list_builtin(l.builtin);
                 ui.set_list_enabled(l.enabled);
                 ui.set_list_action(action_to_idx(l.action));
@@ -2195,7 +2469,9 @@ fn refresh_rules(ui: &AppWindow) {
                 ui.set_entries(ModelRc::new(VecModel::from(entries)));
             }
             None => {
-                ui.set_rules_view(0);
+                if ui.get_rules_view() == 1 {
+                    ui.set_rules_view(0);
+                }
                 ui.set_entries(ModelRc::new(VecModel::from(Vec::<EntryItem>::new())));
             }
         }
@@ -2234,7 +2510,7 @@ fn update_sets(ui: &AppWindow, force: bool) {
                 let was_ready = with_app(|app| match &res {
                     Ok(()) => app.set_status.remove(&tag).is_some(),
                     Err(e) => {
-                        push_log(app, format!("foxray: набор {} не скачался — {e}", foxray::rules::entry_name(&tag)));
+                        app.log.system(LogKind::Warning, "Правила", format!("Набор {} не скачался — {e}", foxray::rules::entry_name(&tag)));
                         // старый файл (если был) продолжает работать
                         let st = if geo::is_ready(&dir, &tag) { "не обновился" } else { "не скачался" };
                         app.set_status.insert(tag.clone(), st.into());
@@ -2252,19 +2528,23 @@ fn update_sets(ui: &AppWindow, force: bool) {
 
 /// Сохранить rules.json и (если подключены и apply) переподключиться через 1.5 с.
 fn rules_changed(ui: &AppWindow, apply: bool) {
+    if let Err(error) = with_app(|app| app.rules.save(&app.store.rules_path().to_string_lossy())) {
+        report_rules_error(ui, error);
+        return;
+    }
+    rules_saved(ui, apply);
+}
+
+fn rules_saved(ui: &AppWindow, apply: bool) {
     refresh_routes(ui);
     zap::user_list_changed(ui);
     let weak = ui.as_weak();
     with_app(|app| {
-        if let Err(e) = app.rules.save(&app.store.rules_path().to_string_lossy()) {
-            push_log(app, format!("foxray: {e}"));
-        }
-        if apply && app.runner.is_some() {
+        if apply && (app.runner.is_some() || app.restart_guard.is_some()) {
             app.apply_timer.start(TimerMode::SingleShot, Duration::from_millis(1500), move || {
                 if let Some(ui) = weak.upgrade() {
-                    if with_app(|app| app.runner.is_some()) {
-                        reconnect(&ui);
-                        show_toast(&ui, "Правила применены");
+                    if with_app(|app| app.runner.is_some() || app.restart_guard.is_some()) {
+                        connect_impl(&ui, true);
                     }
                 }
             });
@@ -2272,16 +2552,42 @@ fn rules_changed(ui: &AppWindow, apply: bool) {
     });
 }
 
+fn report_rules_error(ui: &AppWindow, error: String) {
+    with_app(|app| app.log.system(LogKind::Error, "Правила", error.clone()));
+    refresh_log(ui);
+    show_toast(ui, error);
+}
+
+fn editor_list(app: &App) -> Option<&RuleList> {
+    app.list_draft.as_ref().or_else(|| app.list_sel.and_then(|i| app.rules.lists.get(i)))
+}
+
 fn with_list<R>(f: impl FnOnce(&mut RuleList) -> R) -> Option<R> {
-    with_app(|app| app.list_sel.and_then(|i| app.rules.lists.get_mut(i)).map(f))
+    with_app(|app| {
+        app.list_draft.as_mut().or_else(|| app.list_sel.and_then(|i| app.rules.lists.get_mut(i))).map(f)
+    })
+}
+
+fn editor_changed(ui: &AppWindow, apply: bool, entries_changed: bool) {
+    let draft = with_app(|app| app.list_draft.is_some());
+    if !draft {
+        rules_changed(ui, apply);
+    }
+    refresh_rules(ui);
+    if !draft && entries_changed {
+        update_sets(ui, false);
+    }
 }
 
 fn setup_rules(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_open_list(move |i| {
         let ui = w.unwrap();
-        with_app(|app| app.list_sel = Some(i as usize));
-        ui.set_editing_list_name(false);
+        with_app(|app| {
+            app.list_draft = None;
+            app.list_sel = Some(i as usize);
+        });
+        ui.set_list_name("".into());
         ui.set_list_from_home(false);
         refresh_rules(&ui);
         ui.set_rules_view(1);
@@ -2291,19 +2597,55 @@ fn setup_rules(ui: &AppWindow) {
     ui.on_add_list(move || {
         let ui = w.unwrap();
         with_app(|app| {
-            app.rules.lists.push(RuleList {
+            app.list_draft = Some(RuleList {
                 name: NEW_LIST_NAME.into(),
                 builtin: false,
                 enabled: true,
                 action: Action::Direct,
                 entries: Vec::new(),
             });
-            app.list_sel = Some(app.rules.lists.len() - 1);
+            app.list_sel = None;
         });
-        rules_changed(&ui, false);
+        ui.set_list_name("".into());
+        ui.set_list_from_home(false);
         refresh_rules(&ui);
         ui.set_rules_view(1);
-        ui.set_editing_list_name(true);
+    });
+
+    let w = ui.as_weak();
+    ui.on_close_rule_editor(move || {
+        let ui = w.unwrap();
+        with_app(|app| {
+            app.list_draft = None;
+            app.list_sel = None;
+        });
+        ui.set_rules_view(0);
+        ui.set_list_from_home(false);
+    });
+
+    let w = ui.as_weak();
+    ui.on_save_list(move || {
+        let ui = w.unwrap();
+        let result = with_app(|app| {
+            let Some(draft) = app.list_draft.as_ref() else { return Ok(None) };
+            if !app.rules.save_new_list(&app.store.rules_path().to_string_lossy(), draft)? {
+                return Ok(None);
+            }
+            let enabled = draft.enabled;
+            app.list_draft = None;
+            app.list_sel = Some(app.rules.lists.len() - 1);
+            Ok::<_, String>(Some(enabled))
+        });
+        match result {
+            Ok(Some(enabled)) => {
+                rules_saved(&ui, enabled);
+                refresh_rules(&ui);
+                update_sets(&ui, false);
+                show_toast(&ui, "Список сохранён");
+            }
+            Ok(None) => {},
+            Err(error) => report_rules_error(&ui, error),
+        }
     });
 
     let w = ui.as_weak();
@@ -2322,8 +2664,7 @@ fn setup_rules(ui: &AppWindow) {
     ui.on_set_list_enabled(move |on| {
         let ui = w.unwrap();
         with_list(|l| l.enabled = on);
-        rules_changed(&ui, true);
-        refresh_rules(&ui);
+        editor_changed(&ui, true, false);
     });
 
     let w = ui.as_weak();
@@ -2334,24 +2675,32 @@ fn setup_rules(ui: &AppWindow) {
                 l.action = idx_to_action(a);
             }
         });
-        rules_changed(&ui, true);
-        refresh_rules(&ui);
+        editor_changed(&ui, true, false);
     });
 
     let w = ui.as_weak();
     ui.on_rename_list(move |name| {
         let ui = w.unwrap();
         let name = name.trim().to_string();
-        if !name.is_empty() {
-            with_list(|l| l.name = name);
-            rules_changed(&ui, false);
+        let draft = with_app(|app| app.list_draft.is_some());
+        if draft || !name.is_empty() {
+            if with_list(|l| {
+                if l.name == name { return false; }
+                l.name = name;
+                true
+            }) == Some(true) {
+                editor_changed(&ui, false, false);
+            }
         }
-        refresh_rules(&ui);
     });
 
     let w = ui.as_weak();
     ui.on_delete_list(move || {
         let ui = w.unwrap();
+        if with_app(|app| app.list_draft.is_some()) {
+            ui.invoke_close_rule_editor();
+            return;
+        }
         let removed = with_app(|app| {
             let i = app.list_sel?;
             if app.rules.lists.get(i)?.builtin {
@@ -2385,28 +2734,14 @@ fn setup_rules(ui: &AppWindow) {
                 l.entries.remove(i as usize);
             }
         });
-        rules_changed(&ui, true);
-        refresh_rules(&ui);
+        editor_changed(&ui, true, false);
     });
 
     // Выбор программы из запущенных.
     let w = ui.as_weak();
-    ui.on_pick_process(move || {
-        let ui = w.unwrap();
-        with_app(|app| app.process_filter.clear());
-        ui.set_processes(ModelRc::new(VecModel::from(Vec::<SharedString>::new())));
-        ui.set_picking(true);
-        let weak = ui.as_weak();
-        std::thread::spawn(move || {
-            let list = sys::running_processes();
-            let _ = slint::invoke_from_event_loop(move || {
-                with_app(|app| app.processes = list);
-                if let Some(ui) = weak.upgrade() {
-                    refresh_processes(&ui);
-                }
-            });
-        });
-    });
+    ui.on_pick_process(move || open_process_picker(&w.unwrap(), false));
+    let w = ui.as_weak();
+    ui.on_vpn_app_pick(move || open_process_picker(&w.unwrap(), true));
 
     let w = ui.as_weak();
     ui.on_process_filter(move |f| {
@@ -2415,9 +2750,14 @@ fn setup_rules(ui: &AppWindow) {
     });
 
     let w = ui.as_weak();
-    ui.on_process_chosen(move |name| {
+    ui.on_process_chosen(move |name, path| {
         let ui = w.unwrap();
+        vpn_apps::cancel_browse(&ui);
         ui.set_picking(false);
+        if ui.get_process_picker_paths() {
+            vpn_apps::add_application(&ui, &path);
+            return;
+        }
         // Linux: у программ нет .exe — помечаем явно, иначе «python3.12» примется за домен.
         let name = if cfg!(windows) || name.to_ascii_lowercase().ends_with(".exe") {
             name.to_string()
@@ -2434,7 +2774,9 @@ fn setup_rules(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_close_picker(move || {
         zap::take_pick_game();
-        w.unwrap().set_picking(false)
+        let ui = w.unwrap();
+        vpn_apps::cancel_browse(&ui);
+        ui.set_picking(false);
     });
 
     // Выбор готового набора.
@@ -2464,7 +2806,7 @@ fn setup_rules(ui: &AppWindow) {
                 false
             } else {
                 // новый пустой список сразу называем по сервису
-                if !l.builtin && l.entries.is_empty() && l.name == NEW_LIST_NAME {
+                if !l.builtin && l.entries.is_empty() && (l.name == NEW_LIST_NAME || l.name.is_empty()) {
                     l.name = sv.name.to_string();
                 }
                 for e in sv.entries {
@@ -2478,11 +2820,8 @@ fn setup_rules(ui: &AppWindow) {
         if added.is_none() {
             return;
         }
-        ui.set_editing_list_name(false);
-        rules_changed(&ui, true);
-        refresh_rules(&ui);
+        editor_changed(&ui, true, true);
         refresh_set_picker(&ui);
-        update_sets(&ui, false);
     });
 
     let w = ui.as_weak();
@@ -2494,9 +2833,7 @@ const NEW_LIST_NAME: &str = "Новый список";
 /// Каталог наборов с заголовками групп; отмечены те, что уже есть в открытом списке.
 fn refresh_set_picker(ui: &AppWindow) {
     let rows: Vec<SetRow> = with_app(|app| {
-        let current: Vec<String> = app
-            .list_sel
-            .and_then(|i| app.rules.lists.get(i))
+        let current: Vec<String> = editor_list(app)
             .map(|l| l.entries.iter().map(|e| e.to_ascii_lowercase()).collect())
             .unwrap_or_default();
         let f = app.set_filter.trim().to_string();
@@ -2530,7 +2867,7 @@ fn refresh_set_picker(ui: &AppWindow) {
 fn add_entries(ui: &AppWindow, text: &str) {
     // «Через zapret»: домены, которые уже есть в сборке zapret, не дублируем.
     let build = with_app(|app| {
-        let zap = app.list_sel.and_then(|i| app.rules.lists.get(i)).is_some_and(|l| l.action == Action::Zapret);
+        let zap = editor_list(app).is_some_and(|l| l.action == Action::Zapret);
         if zap { zapret_build_domains(&app.store.dir) } else { Vec::new() }
     });
     let mut dup: Vec<String> = Vec::new();
@@ -2567,18 +2904,51 @@ fn add_entries(ui: &AppWindow, text: &str) {
         show_toast(ui, format!("{} уже есть в сборке zapret", dup.join(", ")));
     }
     if changed {
-        rules_changed(ui, true);
-        refresh_rules(ui);
-        update_sets(ui, false);
+        editor_changed(ui, true, true);
     }
 }
 
+fn open_process_picker(ui: &AppWindow, protection: bool) {
+    if protection {
+        zap::take_pick_game();
+    }
+    let generation = with_app(|app| {
+        app.process_filter.clear();
+        app.processes.clear();
+        app.process_picker_generation += 1;
+        app.process_picker_generation
+    });
+    refresh_processes(ui);
+    ui.set_process_picker_paths(protection);
+    ui.set_process_picker_loading(true);
+    ui.set_picking(true);
+    let weak = ui.as_weak();
+    std::thread::spawn(move || {
+        let list = if protection {
+            vpn_apps::running_choices()
+        } else {
+            sys::running_processes().into_iter().map(|name| (name, String::new())).collect()
+        };
+        let _ = slint::invoke_from_event_loop(move || {
+            let Some(ui) = weak.upgrade() else { return };
+            if !ui.get_picking() || !with_app(|app| generation == app.process_picker_generation) {
+                return;
+            }
+            with_app(|app| app.processes = list);
+            ui.set_process_picker_loading(false);
+            refresh_processes(&ui);
+        });
+    });
+}
+
 fn refresh_processes(ui: &AppWindow) {
-    let items: Vec<SharedString> = with_app(|app| {
+    let items: Vec<ProcessChoice> = with_app(|app| {
         app.processes
             .iter()
-            .filter(|p| app.process_filter.is_empty() || p.to_lowercase().contains(&app.process_filter))
-            .map(|p| SharedString::from(p.as_str()))
+            .filter(|(name, path)| app.process_filter.is_empty()
+                || name.to_lowercase().contains(&app.process_filter)
+                || path.to_lowercase().contains(&app.process_filter))
+            .map(|(name, path)| ProcessChoice { name: name.as_str().into(), path: path.as_str().into() })
             .collect()
     });
     ui.set_processes(ModelRc::new(VecModel::from(items)));
@@ -2637,7 +3007,6 @@ fn dns_changed(ui: &AppWindow) {
                 if let Some(ui) = weak.upgrade() {
                     if with_app(|app| app.runner.is_some()) {
                         reconnect(&ui);
-                        show_toast(&ui, "DNS применён");
                     }
                 }
             });
@@ -2657,7 +3026,7 @@ fn setup_settings(ui: &AppWindow) {
         });
         ui.set_lan_bypass(on);
         if with_app(|app| app.runner.is_some()) {
-            reconnect(&ui);
+            connect_impl(&ui, true);
         }
     });
 
@@ -2670,7 +3039,7 @@ fn setup_settings(ui: &AppWindow) {
         });
         ui.set_remote_direct(on);
         if with_app(|app| app.runner.is_some()) {
-            reconnect(&ui);
+            connect_impl(&ui, true);
         }
     });
 
@@ -2755,6 +3124,26 @@ fn setup_settings(ui: &AppWindow) {
         with_app(|app| app.log.clear());
         refresh_log(&w.unwrap());
     });
+    let w = ui.as_weak();
+    ui.on_log_filter_changed(move || refresh_log(&w.unwrap()));
+    let w = ui.as_weak();
+    ui.on_copy_log(move || {
+        let ui = w.unwrap();
+        let text = with_app(|app| {
+            app.log.visible(ui.get_log_filter(), &ui.get_log_query(), ui.get_log_grouped())
+                .into_iter().map(|entry| {
+                    let mut line = format!("{} UTC [{}] {} — {}", entry.time, entry.kind.label(),
+                        journal::group(entry), entry.title);
+                    if !entry.endpoint.is_empty() { line += &format!(" · {}", entry.endpoint); }
+                    if !entry.details.is_empty() { line += &format!("\n{}", entry.details); }
+                    line
+                }).collect::<Vec<_>>().join("\n")
+        });
+        match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.set_text(text)) {
+            Ok(()) => show_toast(&ui, "Записи скопированы"),
+            Err(error) => show_toast(&ui, format!("Не удалось скопировать журнал: {error}")),
+        }
+    });
 }
 
 fn set_autostart(ui: &AppWindow, on: bool) {
@@ -2833,8 +3222,14 @@ fn refresh_tray() {
 
 fn show_window(ui: &AppWindow) {
     let _ = ui.show();
-    ui.window().set_minimized(false);
-    let _ = style_window(ui);
+    if is_wayland(ui) {
+        use slint::winit_030::WinitWindowAccessor;
+        ui.window().with_winit_window(|window| window.focus_window());
+    } else {
+        ui.window().set_minimized(false);
+        let _ = style_window(ui);
+    }
+    repaint_window(ui);
 }
 
 fn poll_tray(ui: &AppWindow) {

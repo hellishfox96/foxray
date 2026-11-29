@@ -3,10 +3,16 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
+#[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+
+#[cfg(windows)]
+mod windows_child;
+#[cfg(windows)]
+use windows_child::Child;
 
 #[derive(Debug, Clone)]
 pub enum Event {
@@ -34,54 +40,75 @@ impl Runner {
         singbox: &Path,
         config: &Path,
         api_port: u16,
+        protected_restart: bool,
         on_event: impl Fn(Event) + Send + Sync + 'static,
     ) -> std::io::Result<Self> {
-        let mut cmd = Command::new(singbox);
-        cmd.arg("run")
-            .arg("-c")
-            .arg(config)
-            .arg("--disable-color")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(dir) = config.parent() {
-            cmd.current_dir(dir);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
+        Self::start_inner(singbox, config, api_port, protected_restart, protected_restart, on_event)
+    }
+
+    /// Конфигурация должна писать `sing-box started` на уровне info.
+    pub fn start_confirmed(
+        singbox: &Path,
+        config: &Path,
+        api_port: u16,
+        protected_restart: bool,
+        on_event: impl Fn(Event) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(singbox, config, api_port, protected_restart, true, on_event)
+    }
+
+    fn start_inner(
+        singbox: &Path,
+        config: &Path,
+        api_port: u16,
+        protected_restart: bool,
+        require_startup_log: bool,
+        on_event: impl Fn(Event) + Send + Sync + 'static,
+    ) -> std::io::Result<Self> {
         #[cfg(unix)]
         let pid_file = config.parent().map(|d| d.join(PID_FILE));
         #[cfg(unix)]
         if let Some(dir) = config.parent() {
             kill_stale(dir);
         }
-        let mut child = cmd.spawn()?;
+        #[cfg(not(windows))]
+        let (child, pipes) = {
+            let mut cmd = Command::new(singbox);
+            cmd.arg("run")
+                .arg("-c")
+                .arg(config)
+                .arg("--disable-color")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if let Some(dir) = config.parent() {
+                cmd.current_dir(dir);
+            }
+            let mut child = cmd.spawn()?;
+            let pipes: Vec<Box<dyn Read + Send>> = vec![
+                Box::new(child.stdout.take().unwrap()),
+                Box::new(child.stderr.take().unwrap()),
+            ];
+            (child, pipes)
+        };
+        #[cfg(windows)]
+        let (child, pipes): (_, Vec<Box<dyn Read + Send>>) = {
+            let (child, output) = Child::spawn(singbox, config)?;
+            (child, vec![Box::new(output)])
+        };
         #[cfg(unix)]
         if let Some(p) = &pid_file {
             let _ = std::fs::write(p, child.id().to_string());
         }
-        // sing-box умрёт вместе с Foxray (даже при падении), а не останется висеть с TUN.
-        #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            crate::winjob::bind(child.as_raw_handle() as _);
-        }
-
         let on_event: Arc<dyn Fn(Event) + Send + Sync> = Arc::new(on_event);
         let last_error = Arc::new(Mutex::new(None::<String>));
+        let startup_logged = Arc::new(AtomicBool::new(false));
 
         // Читаем stdout и stderr построчно.
-        let pipes: Vec<Box<dyn Read + Send>> = vec![
-            Box::new(child.stdout.take().unwrap()),
-            Box::new(child.stderr.take().unwrap()),
-        ];
         for pipe in pipes {
             let ev = on_event.clone();
             let last = last_error.clone();
+            let startup_logged = startup_logged.clone();
             std::thread::spawn(move || {
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     let line = line.trim_end().to_string();
@@ -90,6 +117,9 @@ impl Runner {
                     }
                     if line.contains("FATAL") || line.contains("ERROR") && line.contains("start") {
                         *last.lock().unwrap() = Some(short_error(&line));
+                    }
+                    if require_startup_log && line.contains("sing-box started (") {
+                        startup_logged.store(true, Ordering::SeqCst);
                     }
                     ev(Event::Log(line));
                 }
@@ -110,12 +140,21 @@ impl Runner {
                 let t0 = Instant::now();
                 let mut started = false;
                 while !stopping.load(Ordering::SeqCst) && exited(&child).is_none() {
-                    if api_alive(api_port) {
+                    if (!require_startup_log || startup_logged.load(Ordering::SeqCst))
+                        && api_alive(api_port) && exited(&child).is_none()
+                    {
                         started = true;
                         ev(Event::Started);
                         break;
                     }
                     if t0.elapsed() > Duration::from_secs(20) {
+                        if protected_restart {
+                            *last_error.lock().unwrap() =
+                                Some("sing-box не завершил запуск за 20 секунд".into());
+                            if child.lock().unwrap().kill().is_ok() {
+                                break;
+                            }
+                        }
                         ev(Event::Log("foxray: sing-box не отвечает уже 20 секунд".into()));
                     }
                     std::thread::sleep(Duration::from_millis(250));
@@ -180,7 +219,14 @@ impl Runner {
                     std::thread::sleep(Duration::from_millis(50));
                 }
             }
-            let _ = c.kill();
+            #[cfg(windows)]
+            if c.stop_gracefully().is_err() {
+                let _ = c.kill();
+            }
+            #[cfg(not(windows))]
+            if !matches!(c.try_wait(), Ok(Some(_))) {
+                let _ = c.kill();
+            }
             let _ = c.wait();
             #[cfg(unix)]
             if let Some(p) = &self.pid_file {

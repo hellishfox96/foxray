@@ -1,6 +1,7 @@
 //! Системные мелочи: скрытые окна консоли, список процессов, автозапуск.
 
 use std::process::Command;
+use std::path::PathBuf;
 
 /// Окна пароля (pkexec) — по одному. Агент polkit в Xfce и др. не умеет показывать два запроса
 /// сразу: второй (права sing-box при подключении + помощник zapret) отменяет первый — окно мигает
@@ -67,15 +68,9 @@ pub fn running_processes() -> Vec<String> {
     } else {
         // Linux: имя исполняемого файла из /proc/<pid>/exe — именно его сравнивает sing-box.
         // Чужие и системные процессы (ссылка не читается) пропускаем.
-        std::fs::read_dir("/proc")
-            .map(|dir| {
-                dir.flatten()
-                    .filter(|e| e.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
-                    .filter_map(|e| std::fs::read_link(e.path().join("exe")).ok())
-                    .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
-                    .collect()
-            })
-            .unwrap_or_default()
+        running_executables().iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().trim_end_matches(" (deleted)").to_string()))
+            .collect()
     };
     // Системный мусор, который никто не захочет маршрутизировать.
     const SKIP: &[&str] = &[
@@ -93,6 +88,61 @@ pub fn running_processes() -> Vec<String> {
     names.sort_by_key(|n| n.to_ascii_lowercase());
     names.dedup_by_key(|n| n.to_ascii_lowercase());
     names
+}
+
+/// Пути к исполняемым файлам из снимка процессов. Недоступные и завершившиеся пропускаем.
+#[cfg(not(windows))]
+pub fn running_executables() -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir("/proc") else { return Vec::new() };
+    entries.flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().bytes().all(|b| b.is_ascii_digit()))
+        .filter_map(|entry| std::fs::read_link(entry.path().join("exe")).ok())
+        .collect()
+}
+
+#[cfg(windows)]
+pub fn running_executables() -> Vec<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Vec::new();
+    }
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of_val(&entry) as u32;
+    let mut paths = Vec::new();
+    let mut path = vec![0; 32768];
+    let mut has_entry = unsafe { Process32FirstW(snapshot, &mut entry) };
+    while has_entry != 0 {
+        let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
+        if !process.is_null() {
+            let mut len = path.len() as u32;
+            let found = unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut len) };
+            unsafe { CloseHandle(process) };
+            if found != 0 && len != 0 {
+                paths.push(PathBuf::from(std::ffi::OsString::from_wide(&path[..len as usize])));
+            }
+        }
+        has_entry = unsafe { Process32NextW(snapshot, &mut entry) };
+    }
+    unsafe { CloseHandle(snapshot) };
+    paths
+}
+
+#[cfg(all(test, any(windows, target_os = "linux")))]
+#[test]
+fn running_executables_contains_the_current_process() {
+    let current = std::env::current_exe().unwrap().canonicalize().unwrap();
+    assert!(running_executables().into_iter().any(|path| {
+        path.canonicalize().is_ok_and(|path| path == current)
+    }));
 }
 
 /// Автозапуск.

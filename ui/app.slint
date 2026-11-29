@@ -1,4 +1,4 @@
-import { ListView, ScrollView } from "std-widgets.slint";
+import { ScrollView } from "std-widgets.slint";
 
 // =====================================================================
 // Данные из Rust
@@ -23,6 +23,22 @@ export struct Row {
     first: bool,        // строка — верх карточки группы
     last: bool,         // строка — низ карточки группы
     fav: bool,          // сервер в избранном / группа «Избранное»
+}
+
+export struct LogRow {
+    id: string,
+    header: string,
+    title: string,
+    subtitle: string,
+    time: string,
+    kind: int,
+    label: string,
+    details: string,
+}
+
+export struct ProcessChoice {
+    name: string,
+    path: string,
 }
 
 export struct RuleCard {
@@ -121,6 +137,8 @@ export global Theme {
     out property <color> panel: #16191f;
     out property <color> card: #1c2028;
     out property <color> card2: #232833;
+    out property <color> group-header: #20242d;
+    out property <color> row-divider: #222731;
     out property <color> line: #2a303b;
     out property <color> text: #eceef2;
     out property <color> muted: #8b93a1;
@@ -147,6 +165,7 @@ global Icons {
     out property <string> download: "M12 4 L12 15 M7 10.5 L12 15.5 L17 10.5 M5 19.5 L19 19.5";
     out property <string> arrow: "M5 12 L19 12 M13 6 L19 12 L13 18";
     out property <string> shield: "M12 3 L19 6 L19 11 Q19 17.5 12 21 Q5 17.5 5 11 L5 6 Z";
+    out property <string> lock: "M5 10 H19 V21 H5 Z M8 10 V7 A4 4 0 0 1 16 7 V10 M12 14 V17";
     out property <string> block: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M5.6 5.6 L18.4 18.4";
     out property <string> bolt: "M13 2 L4 14 L11 14 L10 22 L19 10 L12 10 Z";
     out property <string> search: "M11 4 A7 7 0 1 0 11 18 A7 7 0 1 0 11 4 Z M20 20 L16.5 16.5";
@@ -200,16 +219,22 @@ component Icon inherits Path {
 component IconButton inherits Rectangle {
     in property <string> icon;
     in property <bool> accent: false;
+    in property <bool> danger: false;
     in property <color> tint: Theme.muted;
     in property <color> hover-tint: Theme.text;
     in property <length> size: 32px;
+    in property <bool> available: true;
+    in property <color> resting-background: Theme.card;
+    in property <color> hover-background: Theme.card2;
     callback clicked();
     width: size;
     height: size;
     border-radius: 9px;
-    background: accent ? (ta.has-hover ? #ff8c4a : Theme.accent) : (ta.has-hover ? Theme.card2 : Theme.card);
+    background: danger ? (ta.has-hover ? #f07b70 : Theme.bad)
+        : accent ? (ta.has-hover ? #ff8c4a : Theme.accent) : (ta.has-hover ? root.hover-background : root.resting-background);
     animate background { duration: 120ms; }
     ta := TouchArea {
+        enabled: root.available;
         mouse-cursor: pointer;
         clicked => { root.clicked(); }
     }
@@ -217,7 +242,7 @@ component IconButton inherits Rectangle {
         width: 16px;
         height: 16px;
         commands: root.icon;
-        tint: root.accent ? white : (ta.has-hover ? root.hover-tint : root.tint);
+        tint: root.accent || root.danger ? white : (ta.has-hover ? root.hover-tint : root.tint);
     }
 }
 
@@ -269,9 +294,29 @@ component Switch inherits Rectangle {
     }
 }
 
+component ZapretInstallProgress inherits VerticalLayout {
+    in property <string> stage;
+    in property <int> percent;
+    spacing: 5px;
+    Text { text: root.stage; font-size: 11.5px; color: Theme.muted; overflow: elide; }
+    Rectangle {
+        height: 4px;
+        border-radius: 2px;
+        background: #ffffff12;
+        Rectangle {
+            x: root.percent >= 0 ? 0px : parent.width * (0.35 + 0.35 * sin(animation-tick() / 1ms * 0.004 * 1rad));
+            width: parent.width * (root.percent >= 0 ? root.percent / 100.0 : 0.3);
+            height: parent.height;
+            border-radius: 2px;
+            background: Theme.zap;
+        }
+    }
+}
+
 component Segmented inherits Rectangle {
     in property <[string]> items;
     in property <int> current;
+    in property <bool> equal-widths: false;
     callback changed(int);
     height: 34px;
     border-radius: 10px;
@@ -279,10 +324,13 @@ component Segmented inherits Rectangle {
     HorizontalLayout {
         padding: 3px;
         for it[i] in root.items: Rectangle {
+            min-width: root.equal-widths ? 0px : seg-text.preferred-width;
+            preferred-width: root.equal-widths ? 0px : seg-text.preferred-width;
+            horizontal-stretch: 1;
             border-radius: 8px;
             background: i == root.current ? Theme.card2 : (sta.has-hover ? #ffffff08 : transparent);
             animate background { duration: 120ms; }
-            Text {
+            seg-text := Text {
                 text: it;
                 color: i == root.current ? Theme.text : Theme.muted;
                 font-size: 12.5px;
@@ -423,6 +471,14 @@ component Radio inherits Rectangle {
     }
 }
 
+export struct RowDetail { value: string, caption: string }
+
+component CountryFlag inherits Image {
+    height: 14px;
+    width: 17.5px;
+    image-fit: contain;
+}
+
 /// Строка настроек в новом стиле: цветной значок, название, подпись, справа — @children.
 /// first/last — для скруглений подсветки и разделителя в карточке.
 component IRow inherits Rectangle {
@@ -433,6 +489,7 @@ component IRow inherits Rectangle {
     in property <string> subtitle;
     in property <color> subtitle-color: Theme.dim;
     in property <bool> clickable: false;
+    out property <bool> hovered: ita.has-hover;
     /// Подсказка «i» рядом с названием.
     in property <string> tip;
     in property <bool> first: false;
@@ -718,16 +775,70 @@ component Card inherits Rectangle {
     background: Theme.card;
 }
 
+component NetworkAddressGroup inherits Card {
+    in property <string> title;
+    in property <string> tip;
+
+    VerticalLayout {
+        Rectangle {
+            height: 42px;
+            border-top-left-radius: 12px;
+            border-top-right-radius: 12px;
+            background: Theme.group-header;
+            HorizontalLayout {
+                padding-left: 12px;
+                padding-right: 12px;
+                spacing: 8px;
+                Text { text: root.title; color: Theme.text; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
+                if root.tip != "": VerticalLayout {
+                    alignment: center;
+                    InfoDot { tip: root.tip; }
+                }
+                Rectangle { horizontal-stretch: 1; }
+            }
+        }
+        @children
+    }
+}
+
+component NetworkAddressRow inherits Rectangle {
+    in property <string> value;
+    in property <string> caption;
+    in property <image> flag;
+
+    min-height: 48px;
+    Rectangle { y: 0px; x: 12px; width: parent.width - 24px; height: 1px; background: Theme.row-divider; }
+    HorizontalLayout {
+        padding: 12px;
+        padding-top: 6px;
+        padding-bottom: 6px;
+        spacing: 8px;
+        VerticalLayout {
+            alignment: center;
+            horizontal-stretch: 1;
+            min-width: 0px;
+            spacing: 2px;
+            Text { text: root.value; color: Theme.text; font-size: 13px; overflow: elide; }
+            if root.caption != "": Text { text: root.caption; color: Theme.muted; font-size: 11px; wrap: word-wrap; }
+        }
+        if root.flag.width > 0: VerticalLayout {
+            alignment: center;
+            CountryFlag { source: root.flag; }
+        }
+    }
+}
+
 component Button2 inherits Rectangle {
     in property <string> text;
     in property <string> icon;
     in property <bool> primary: false;
+    in property <bool> available: true;
     /// Кнопка лежит на карточке — фон светлее, иначе сливается.
     in property <bool> raised: false;
     callback clicked();
     height: raised ? 30px : 36px;
     border-radius: raised ? 8px : 10px;
-    background: primary ? (bta.has-hover ? #ff8c4a : Theme.accent)
+    background: !available ? Theme.card2 : primary ? (bta.has-hover ? #ff8c4a : Theme.accent)
         : raised ? (bta.has-hover ? #323946 : Theme.card2)
         : (bta.has-hover ? Theme.card2 : Theme.card);
     animate background { duration: 120ms; }
@@ -748,18 +859,177 @@ component Button2 inherits Rectangle {
         }
         Text {
             text: root.text;
-            color: root.primary ? white : Theme.text;
+            color: !root.available ? Theme.dim : root.primary ? white : Theme.text;
             font-size: 13px;
             font-weight: root.primary ? 600 : 400;
             vertical-alignment: center;
         }
     }
     bta := TouchArea {
-        mouse-cursor: pointer;
+        enabled: root.available;
+        mouse-cursor: root.available ? pointer : default;
         clicked => { root.clicked(); }
     }
 }
 
+
+component PickerPanel inherits Rectangle {
+    in property <string> title;
+    in property <string> icon;
+    in property <string> search-placeholder;
+    in property <string> browse-text;
+    in property <bool> browse-pending: false;
+    callback search(string);
+    callback browse();
+    callback close();
+    background: #000000a0;
+    opacity: 0;
+    init => { self.opacity = 1; }
+    animate opacity { duration: 160ms; }
+    TouchArea { clicked => { root.close(); } }
+    Rectangle {
+        x: 16px;
+        y: (parent.height - self.height) / 2;
+        width: parent.width - 32px;
+        height: min(540px, parent.height - 96px);
+        border-radius: 16px;
+        background: Theme.panel;
+        border-width: 1px;
+        border-color: Theme.line;
+        TouchArea {}
+        VerticalLayout {
+            padding: 14px;
+            spacing: 10px;
+            HorizontalLayout {
+                spacing: 8px;
+                if root.icon != "": VerticalLayout {
+                    alignment: center;
+                    Rectangle {
+                        width: 30px;
+                        height: 30px;
+                        border-radius: 8px;
+                        background: #ff7a2f22;
+                        Icon { width: 16px; height: 16px; commands: root.icon; tint: Theme.accent; }
+                    }
+                }
+                Text {
+                    text: root.title;
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Theme.text;
+                    horizontal-stretch: 1;
+                    vertical-alignment: center;
+                    overflow: elide;
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton { icon: Icons.close; size: 30px; clicked => { root.close(); } }
+                }
+            }
+            if root.search-placeholder != "": Field {
+                inset: true;
+                placeholder-text: root.search-placeholder;
+                edited(t) => { root.search(t); }
+            }
+            if root.browse-text != "": Button2 {
+                text: root.browse-text;
+                icon: Icons.folder;
+                available: !root.browse-pending;
+                horizontal-stretch: 1;
+                clicked => { root.browse(); }
+            }
+            @children
+        }
+    }
+}
+
+component ThinScrollThumb inherits Rectangle {
+    in property <length> view-height;
+    in property <length> content-height;
+    in property <length> content-y;
+    in property <length> right-edge;
+    visible: root.content-height > root.view-height;
+    width: 3px;
+    x: root.right-edge - self.width - 4px;
+    border-radius: 1.5px;
+    background: #ffffff2a;
+    height: min(root.view-height, max(24px, root.view-height * root.view-height / max(1px, root.content-height)));
+    y: (root.view-height - self.height)
+        * min(max(0px, -root.content-y), max(0px, root.content-height - root.view-height))
+        / max(1px, root.content-height - root.view-height);
+}
+
+component PickerScrollList inherits Rectangle {
+    in property <length> spacing: 0px;
+    vertical-stretch: 1;
+    fl := Flickable {
+        x: 0px;
+        width: parent.width;
+        height: parent.height;
+        content-height: items.preferred-height;
+        items := VerticalLayout {
+            width: fl.width;
+            alignment: start;
+            spacing: root.spacing;
+            @children
+        }
+    }
+    ThinScrollThumb {
+        right-edge: parent.width + 14px;
+        view-height: fl.height;
+        content-height: fl.content-height;
+        content-y: fl.content-y;
+    }
+}
+
+component PickerOption inherits Rectangle {
+    in property <string> title;
+    in property <string> subtitle;
+    in property <string> icon;
+    in property <string> action-icon;
+    in property <bool> selected;
+    callback clicked();
+    height: 50px;
+    Rectangle {
+        height: parent.height - 4px;
+        border-radius: 9px;
+        background: root.selected ? #ff7a2f1c : pick.has-hover ? Theme.card2 : Theme.card;
+        animate background { duration: 120ms; }
+        HorizontalLayout {
+            padding-left: 9px;
+            padding-right: 9px;
+            spacing: 9px;
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 28px;
+                    height: 28px;
+                    border-radius: 8px;
+                    background: root.selected ? #ff7a2f26 : Theme.card2;
+                    Icon { width: 14px; height: 14px; commands: root.icon; tint: root.selected ? Theme.accent : Theme.muted; }
+                }
+            }
+            VerticalLayout {
+                alignment: center;
+                horizontal-stretch: 1;
+                min-width: 0px;
+                spacing: 2px;
+                Text { text: root.title; color: Theme.text; font-size: 13px; overflow: elide; }
+                if root.subtitle != "": Text { text: root.subtitle; color: Theme.dim; font-size: 10.5px; overflow: elide; }
+            }
+            VerticalLayout {
+                alignment: center;
+                Icon {
+                    width: 15px;
+                    height: 15px;
+                    commands: root.selected ? Icons.check : root.action-icon;
+                    tint: root.selected ? Theme.accent : Theme.muted;
+                }
+            }
+        }
+        pick := TouchArea { mouse-cursor: pointer; clicked => { root.clicked(); } }
+    }
+}
 
 component Back inherits Rectangle {
     in property <string> text;
@@ -902,7 +1172,7 @@ component GroupHeader inherits Rectangle {
     callback copy-link();
     callback remove();
     height: 46px;
-    background: hta.has-hover ? #252a33 : #20242d;
+    background: hta.has-hover ? #252a33 : Theme.group-header;
     animate background { duration: 120ms; }
     border-top-left-radius: 12px;
     border-top-right-radius: 12px;
@@ -1014,7 +1284,7 @@ component ServerRow inherits Rectangle {
     border-bottom-right-radius: root.info.last ? 12px : 0px;
 
     // Разделитель сверху (под шапкой и между строками).
-    Rectangle { y: 0; x: 12px; width: parent.width - 12px; height: 1px; background: #222731; }
+    Rectangle { y: 0; x: 12px; width: parent.width - 12px; height: 1px; background: Theme.row-divider; }
     if root.info.selected: Rectangle {
         x: 0px;
         y: 10px;
@@ -1300,9 +1570,11 @@ export component AppWindow inherits Window {
     title: "Foxray";
     icon: @image-url("icon.png");
     no-frame: root.frameless;
+    out property <int> frame-width: 380;
+    out property <int> frame-height: 760;
     // Linux: по краям — прозрачные поля под тень (окно чуть больше самого Foxray).
-    width: 380px + 2 * root.pad;
-    height: 720px + 2 * root.pad;
+    width: root.frame-width * 1px + 2 * root.pad;
+    height: root.frame-height * 1px + 2 * root.pad;
     // Linux: окно без рамки — углы скругляем сами (как у Windows 11), за углами окно прозрачное.
     background: root.frameless ? transparent : Theme.bg;
     default-font-size: 13px;
@@ -1314,6 +1586,7 @@ export component AppWindow inherits Window {
     in property <string> status-title: "Отключено";
     in property <string> status-sub: "";
     in property <string> uptime: "";
+    in property <bool> repaint-background;
     in property <bool> has-server: false;
     in property <string> cur-name;
     in property <string> cur-desc;
@@ -1322,6 +1595,9 @@ export component AppWindow inherits Window {
     in property <[RouteRow]> routes;
     callback route-clicked(int);
     in property <string> zapret-home-title;
+    in property <string> zapret-suggestion;
+    callback zapret-accept-suggestion();
+    callback zapret-dismiss-suggestion();
     in property <string> zapret-home-sub;
     in property <string> zapret-home-strategy;
     in property <bool> zapret-home-bad: false;
@@ -1336,9 +1612,17 @@ export component AppWindow inherits Window {
     in property <string> down-total;
     in property <string> up-total;
     in property <int> final-action: 0;
+    in property <string> public-ip: "—";
+    in property <image> public-ip-flag;
+    in property <string> internal-ip: "—";
+    in property <string> dns-status: "—";
+    in property <[RowDetail]> detected-dns;
+    in property <bool> network-busy: false;
+    property <bool> network-details: false;
 
     callback toggle-connection();
     callback set-mode(int);
+    callback check-network();
 
     // ---- Рамка окна ----
     in property <bool> frameless: false;
@@ -1399,6 +1683,11 @@ export component AppWindow inherits Window {
     callback remove-sub-key(string);
     in-out property <string> editing-group: "";
     callback ping-all();
+    in property <bool> servers-pinging: false;
+    private property <bool> servers-page-open: root.tab == 1 && root.servers-view == 0;
+    changed servers-page-open => {
+        if (root.servers-page-open) { root.ping-all(); }
+    }
     callback open-add();
     callback add-links(string);
     callback read-clipboard() -> string;
@@ -1406,9 +1695,23 @@ export component AppWindow inherits Window {
     // ---- Правила ----
     in property <[RuleCard]> rule-cards;
     in property <[RuleCard]> rule-cards-own;
-    in-out property <int> rules-view: 0;   // 0 — списки, 1 — один список
+    in-out property <int> rules-view: 0;   // 0 — списки, 1 — обычный список, 2 — приложения только через VPN
+    in property <[string]> vpn-app-paths;
+    in property <bool> vpn-apps-windows;
+    in property <bool> vpn-apps-file-picker;
+    in property <bool> vpn-apps-filter;
+    in property <string> vpn-apps-summary;
+    in property <string> vpn-apps-status;
+    in-out property <string> vpn-app-input;
+    in-out property <bool> vpn-app-manual;
+    in property <bool> vpn-app-browse-pending;
+    callback vpn-app-add(string);
+    callback vpn-app-pick();
+    callback vpn-app-browse();
+    callback vpn-app-remove(int);
+    callback vpn-apps-filter-toggled(bool);
     in property <int> list-sel: -1;
-    in property <string> list-name;
+    in-out property <string> list-name;
     in property <bool> list-builtin;
     /// Zapret включён — список «Через zapret» действует (иначе его адреса идут как всё остальное).
     in property <bool> zapret-routing: false;
@@ -1421,12 +1724,17 @@ export component AppWindow inherits Window {
     in property <bool> list-enabled;
     in property <int> list-action;
     in property <[EntryItem]> entries;
-    in-out property <bool> editing-list-name: false;
+    in property <bool> list-draft;
+    in property <bool> list-can-save;
     in property <bool> picking: false;
-    in property <[string]> processes;
+    in property <[ProcessChoice]> processes;
+    in property <bool> process-picker-paths;
+    in property <bool> process-picker-loading;
 
     callback open-list(int);
     callback add-list();
+    callback save-list();
+    callback close-rule-editor();
     callback card-enabled(int, bool);
     callback set-list-enabled(bool);
     callback set-list-action(int);
@@ -1437,7 +1745,7 @@ export component AppWindow inherits Window {
     callback toggle-zap-build();
     callback pick-process();
     callback process-filter(string);
-    callback process-chosen(string);
+    callback process-chosen(string, string);
     callback close-picker();
 
     // ---- Настройки ----
@@ -1450,6 +1758,10 @@ export component AppWindow inherits Window {
     in property <bool> zapret-supported: false;
     in property <bool> zapret-enabled: false;
     in property <bool> zapret-installed: false;
+    in property <bool> zapret-needs-strategy: false;
+    private property <bool> zapret-can-toggle: zapret-installed && !zapret-needs-strategy && !zapret-busy && !zapret-testing;
+    in property <string> zapret-install-stage;
+    in property <int> zapret-install-percent: -1;
     in property <string> zapret-info;
     in property <string> zapret-status;
     in property <bool> zapret-status-bad: false;
@@ -1469,6 +1781,7 @@ export component AppWindow inherits Window {
     callback zapret-open-folder();
     in property <bool> lan-bypass: true;
     in property <bool> remote-direct: true;
+    in property <bool> restart-guard-active;
     in property <bool> autostart: false;
     in property <string> autostart-title: "Запускать вместе с Windows";
     in property <bool> connect-on-start: false;
@@ -1480,7 +1793,11 @@ export component AppWindow inherits Window {
     callback dns-address-edited(string);
     in property <[SubItem]> subs;
     in property <string> settings-message;
-    in property <string> log-text;
+    in property <[LogRow]> log-rows;
+    in-out property <int> log-filter;
+    in-out property <string> log-query;
+    in-out property <bool> log-grouped;
+    property <string> expanded-log;
     in property <string> version: "";
     // ---- Обновление ----
     in property <string> app-version;
@@ -1522,6 +1839,8 @@ export component AppWindow inherits Window {
     callback open-rules-file();
     callback clear-log();
     callback open-log();
+    callback copy-log();
+    callback log-filter-changed();
 
     // Всё содержимое — внутри скруглённой «рамки»: и фон, и выезжающие панели обрезаются по углам.
     Rectangle {
@@ -1529,7 +1848,7 @@ export component AppWindow inherits Window {
     y: root.pad;
     width: root.width - 2 * root.pad;
     height: root.height - 2 * root.pad;
-    background: Theme.bg;
+    background: root.repaint-background ? #101217 : Theme.bg;
     border-radius: root.corner;
     clip: root.frameless;
     drop-shadow-blur: root.frameless ? 16px : 0px;
@@ -1562,7 +1881,10 @@ export component AppWindow inherits Window {
 
             // ---------- Главная ----------
             if root.tab == 0 && root.home-view == 0: Page {
+ home-scroll := ScrollView {
  VerticalLayout {
+                width: home-scroll.visible-width;
+                alignment: start;
                 padding: 16px;
                 padding-top: 8px;
                 padding-bottom: 8px;
@@ -1628,7 +1950,7 @@ export component AppWindow inherits Window {
                             alignment: center;
                             Switch {
                                 h: 28px;
-                                on: root.state == 1 || root.state == 2;
+                                on: root.state == 1 || root.state == 2 || root.restart-guard-active;
                                 on-color: root.state == 2 ? Theme.ok : Theme.warn;
                                 toggled => { root.toggle-connection(); }
                             }
@@ -1655,25 +1977,42 @@ export component AppWindow inherits Window {
                     }
                 }
 
-                // ---- Плитка zapret (Windows) ----
+                if root.restart-guard-active && root.state != 1: Hint {
+                    text: "Сеть временно заблокирована до запуска VPN. Чтобы снять блокировку, выключи VPN.";
+                }
+
+                // ---- Плитка zapret ----
                 if root.zapret-supported: Rectangle {
                     border-radius: 14px;
-                    height: 78px;
+                    height: root.zapret-suggestion == "" ? 78px : 166px;
                     background: root.zapret-enabled && !root.zapret-home-bad ? @linear-gradient(120deg, #2c2142 0%, #1c2028 65%)
                               : root.zapret-enabled ? @linear-gradient(120deg, #3a1f1f 0%, #1c2028 65%)
                               : Theme.card;
                     CornerMasks { width: parent.width; height: parent.height; }
                     HorizontalLayout {
+                        y: 0px;
+                        height: 78px;
                         padding-left: 14px;
                         padding-right: 12px;
                         spacing: 12px;
                         VerticalLayout {
                             alignment: center;
-                            Switch {
+                            if root.zapret-can-toggle: Switch {
                                 h: 28px;
                                 on: root.zapret-enabled;
                                 on-color: Theme.zap;
                                 toggled(v) => { root.zapret-toggled(v); }
+                            }
+                            if !root.zapret-can-toggle: Rectangle {
+                                width: 34px;
+                                height: 34px;
+                                border-radius: 10px;
+                                background: #a970ff24;
+                                Icon {
+                                    width: 17px; height: 17px;
+                                    commands: root.zapret-busy ? Icons.download : root.zapret-installed ? Icons.bolt : Icons.block;
+                                    tint: Theme.zap;
+                                }
                             }
                         }
                         VerticalLayout {
@@ -1682,11 +2021,44 @@ export component AppWindow inherits Window {
                             min-width: 0px;
                             Text { text: "ZAPRET"; font-size: 10.5px; color: Theme.muted; letter-spacing: 0.5px; }
                             Text { text: root.zapret-home-title; font-size: 16px; font-weight: 600; color: Theme.text; overflow: elide; }
-                            Text { text: root.zapret-home-sub; font-size: 11.5px; color: root.zapret-home-bad ? #ff9a90 : Theme.muted; overflow: elide; }
+                            if root.zapret-busy: ZapretInstallProgress { stage: root.zapret-install-stage; percent: root.zapret-install-percent; }
+                            if !root.zapret-busy: Text { text: root.zapret-home-sub; font-size: 11.5px; color: root.zapret-home-bad ? #ff9a90 : Theme.muted; overflow: elide; }
                         }
-                        VerticalLayout {
+                        if !root.zapret-busy: VerticalLayout {
                             alignment: center;
-                            TagButton { text: root.zapret-home-strategy; clicked => { root.zapret-from-home = true; root.tab = 3; root.settings-view = 2; } }
+                            if !root.zapret-installed: Button2 { text: "Установить"; raised: true; clicked => { root.zapret-download(); } }
+                            if root.zapret-needs-strategy && !root.zapret-testing: Button2 {
+                                text: "Подобрать стратегию";
+                                raised: true;
+                                clicked => { root.zapret-test(); }
+                            }
+                            if root.zapret-can-toggle || root.zapret-testing: TagButton {
+                                text: root.zapret-home-strategy;
+                                clicked => { root.zapret-from-home = true; root.tab = 3; root.settings-view = 2; }
+                            }
+                        }
+                    }
+                    if root.zapret-suggestion != "": VerticalLayout {
+                        y: 78px;
+                        height: parent.height - self.y;
+                        padding-left: 14px;
+                        padding-right: 12px;
+                        padding-bottom: 10px;
+                        spacing: 6px;
+                        Rectangle { height: 1px; background: Theme.row-divider; }
+                        Text {
+                            text: root.zapret-suggestion;
+                            color: Theme.text;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            vertical-stretch: 1;
+                            vertical-alignment: center;
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button2 { text: "Переключить"; raised: true; clicked => { root.zapret-accept-suggestion(); } }
+                            Button2 { text: "Скрыть"; raised: true; clicked => { root.zapret-dismiss-suggestion(); } }
+                            Rectangle { horizontal-stretch: 1; }
                         }
                     }
                 }
@@ -1705,7 +2077,7 @@ export component AppWindow inherits Window {
                             VerticalLayout { alignment: center; Text { text: "Трафик"; color: Theme.muted; font-size: 12px; } }
                             VerticalLayout {
                                 alignment: center;
-                                InfoDot { tip: "Куда идёт трафик. Метка справа — маршрут: VPN, zapret, напрямую или блок. Серая — сейчас не действует (например, VPN выключен).\n\nПод названием — сколько соединений открыто сейчас и сколько через них прошло.\n\nНажатие на «Всё остальное» переключает: всё через VPN ⇄ через VPN только списки. Остальные строки открывают свои настройки."; }
+                                InfoDot { tip: "Куда идёт трафик. Метка справа — маршрут: VPN, zapret, напрямую или блок. Серая — сейчас не действует (например, VPN выключен).\n\nПод названием — сколько соединений открыто сейчас и сколько через них прошло.\n\n«Маршрут по умолчанию» переключает путь для трафика вне правил. Остальные строки открывают свои настройки."; }
                             }
                             Rectangle { horizontal-stretch: 1; }
                             // «N соединений ›» — список соединений.
@@ -1789,7 +2161,72 @@ export component AppWindow inherits Window {
                         total: root.state == 2 ? root.up-total : "";
                     }
                 }
-                Rectangle { vertical-stretch: 1; }
+                network-card := Card {
+                    property <length> action-size: 30px;
+                    VerticalLayout {
+                        HorizontalLayout {
+                            height: 44px;
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            spacing: 4px;
+                            VerticalLayout { alignment: center; Text { text: "Сеть"; color: Theme.muted; font-size: 12px; } }
+                            VerticalLayout {
+                                alignment: center;
+                                InfoDot { tip: "Foxray обращается к ipleak.net при запуске, после подключения или отключения VPN и по кнопке обновления."; }
+                            }
+                            Rectangle { horizontal-stretch: 1; }
+                            VerticalLayout {
+                                alignment: center;
+                                IconButton {
+                                    icon: Icons.refresh;
+                                    size: network-card.action-size;
+                                    resting-background: Theme.card2;
+                                    hover-background: #2b313d;
+                                    tint: self.available ? Theme.muted : Theme.dim;
+                                    available: !root.network-busy && root.state != 1 && !root.restart-guard-active;
+                                    accessible-role: button;
+                                    accessible-label: "Обновить сведения о сети";
+                                    clicked => { root.check-network(); }
+                                }
+                            }
+                        }
+                        HorizontalLayout {
+                            height: 1px;
+                            padding-left: 12px;
+                            padding-right: 10px;
+                            Rectangle { background: Theme.row-divider; }
+                        }
+                        network-ip-row := IRow {
+                            min-height: 48px;
+                            first: true;
+                            last: true;
+                            icon: Icons.globe;
+                            title: "Внешний IP";
+                            subtitle: root.public-ip;
+                            subtitle-color: Theme.text;
+                            clickable: true;
+                            clicked => { Tip.text = ""; root.network-details = true; }
+                            HorizontalLayout {
+                                if root.public-ip-flag.width > 0: Rectangle {
+                                    width: network-card.action-size;
+                                    CountryFlag { source: root.public-ip-flag; width: 20px; height: 16px; }
+                                }
+                                Rectangle {
+                                    width: network-ip-row.hovered || root.public-ip-flag.width == 0 ? network-card.action-size : 0px;
+                                    animate width { duration: 120ms; easing: ease-out; }
+                                    clip: true;
+                                    Rectangle {
+                                        x: 0px;
+                                        width: network-card.action-size;
+                                        height: parent.height;
+                                        Icon { width: 15px; height: 15px; commands: Icons.right; tint: Theme.muted; }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             }
             }
 
@@ -1919,20 +2356,18 @@ export component AppWindow inherits Window {
                         }
                     }
                     // Тонкая полоса прокрутки у правого края окна (в отступе страницы) — только если список не влезает.
-                    if cfl.content-height > cfl.height: Rectangle {
-                        x: parent.width + 16px - 7px;
-                        width: 3px;
-                        border-radius: 1.5px;
-                        background: #ffffff2a;
-                        height: max(24px, cfl.height * cfl.height / cfl.content-height);
-                        y: (cfl.height - self.height) * (-cfl.content-y) / max(1px, cfl.content-height - cfl.height);
+                    ThinScrollThumb {
+                        right-edge: parent.width + 16px;
+                        view-height: cfl.height;
+                        content-height: cfl.content-height;
+                        content-y: cfl.content-y;
                     }
                 }
             }
             }
 
             // ---------- Серверы ----------
-            if root.tab == 1 && root.servers-view == 0: Page {
+            if root.servers-page-open: Page {
  VerticalLayout {
                 padding: 16px;
                 padding-top: 8px;
@@ -1942,6 +2377,18 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 8px;
                     Text { text: "Серверы"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; height: 36px; }
+                    VerticalLayout {
+                        alignment: center;
+                        IconButton {
+                            icon: Icons.refresh;
+                            size: 30px;
+                            tint: self.available ? Theme.muted : Theme.dim;
+                            available: !root.no-servers && !root.servers-pinging;
+                            accessible-role: button;
+                            accessible-label: "Обновить задержку серверов";
+                            clicked => { root.ping-all(); }
+                        }
+                    }
                     VerticalLayout {
                         alignment: center;
                         IconButton { icon: Icons.plus; accent: true; size: 30px; clicked => { root.open-add(); } }
@@ -2110,6 +2557,18 @@ export component AppWindow inherits Window {
                     content-height: rvl.preferred-height;
                     rvl := VerticalLayout {
                         alignment: start;
+                        Group {
+                            padding-top: 6px;
+                            SectionHead {
+                                text: "МАРШРУТ ПО УМОЛЧАНИЮ";
+                                tip: "Куда направлять трафик, если ни одно правило не сработало, пока VPN подключён.";
+                            }
+                            Segmented {
+                                items: ["Через VPN", "Напрямую"];
+                                current: root.final-action;
+                                changed(i) => { root.set-mode(i); }
+                            }
+                        }
                         VerticalLayout { padding-top: 12px; padding-bottom: 6px; padding-left: 2px; SectionHead { text: "БАЗОВЫЕ СПИСКИ"; } }
                         for c in root.rule-cards: RuleListRow {
                             card: c;
@@ -2123,170 +2582,302 @@ export component AppWindow inherits Window {
                             open => { root.open-list(c.index); }
                             toggled(v) => { root.card-enabled(c.index, v); }
                         }
+                        VerticalLayout {
+                            padding-top: 12px;
+                            Card {
+                                IRow {
+                                    first: true;
+                                    last: true;
+                                    clickable: true;
+                                    icon: Icons.lock;
+                                    tint: Theme.vpn;
+                                    title: "Защита приложений";
+                                    subtitle: root.vpn-apps-summary;
+                                    clicked => { root.rules-view = 2; }
+                                    Chevron {}
+                                }
+                            }
+                        }
+                        VerticalLayout { padding-top: 16px; padding-bottom: 6px; padding-left: 2px; SectionHead { text: "МАРШРУТИЗАЦИЯ"; } }
+                        Card {
+                            VerticalLayout {
+                                IRow {
+                                    first: true;
+                                    icon: Icons.lan;
+                                    tint: Theme.ok;
+                                    title: "Локальная сеть напрямую";
+                                    subtitle: "Роутер, NAS и принтеры — мимо VPN";
+                                    VerticalLayout { alignment: center; Switch { on: root.lan-bypass; toggled(v) => { root.lan-bypass-toggled(v); } } }
+                                }
+                                IRow {
+                                    last: true;
+                                    icon: Icons.monitor;
+                                    tint: Theme.ok;
+                                    title: "Удалённый доступ напрямую";
+                                    subtitle: root.remote-direct ? "RDP — мимо VPN, на любом порту" : "RDP идёт как всё остальное";
+                                    tip: "Программы удалённого рабочего стола идут мимо VPN на любом порту. Другие программы идут напрямую при подключении на порт 3389.";
+                                    VerticalLayout { alignment: center; Switch { on: root.remote-direct; toggled(v) => { root.remote-direct-toggled(v); } } }
+                                }
+                            }
+                        }
                         Rectangle { height: 8px; }
                     }
                 }
             }
             }
 
-            // ---------- Правила: один список ----------
-            if root.tab == 2 && root.rules-view == 1: Page {
- VerticalLayout {
-                padding: 16px;
-                padding-top: 8px;
-                padding-bottom: 0px; // список уходит прямо под вкладки
-                spacing: 10px;
-
-                Back {
-                    text: root.list-from-home ? "Главная" : "Правила";
-                    clicked => {
-                        if (root.list-from-home) { root.tab = 0; }
-                        root.rules-view = 0;
-                        root.editing-list-name = false;
-                        root.list-from-home = false;
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 6px;
-                    if !root.editing-list-name: Text {
-                        text: root.list-name;
-                        font-size: 21px;
-                        font-weight: 700;
-                        color: Theme.text;
-                        vertical-alignment: center;
-                        overflow: elide;
-                    }
-                    if !root.editing-list-name && root.list-builtin: VerticalLayout {
-                        alignment: center;
-                        InfoDot {
-                            tip: root.list-action == 3
-                                ? "Домены и адреса идут мимо VPN, а zapret обходит для них блокировку. Если zapret выключен — они идут как всё остальное (обычно через VPN). Этот список важнее «Напрямую» и «Через VPN». Готовые наборы тоже можно; программы — нет: zapret работает по адресам. IP-адреса подхватывают не все стратегии."
-                                : (root.list-action == 0 ? "Базовый список: всё из него идёт через VPN."
-                                : root.list-action == 1 ? "Базовый список: всё из него идёт напрямую, мимо VPN."
-                                : "Базовый список: всё из него блокируется.")
-                                + " Его нельзя удалить — только выключить или очистить.";
-                        }
-                    }
-                    if !root.editing-list-name: Rectangle { horizontal-stretch: 1; }
-                    if root.editing-list-name: Field {
-                        horizontal-stretch: 1;
-                        text: root.list-name;
-                        accepted(t) => {
-                            root.rename-list(t);
-                            root.editing-list-name = false;
-                        }
-                        init => {
-                            self.focus();
-                            self.select-all();
-                        }
-                    }
-                    if !root.editing-list-name && !root.list-builtin: VerticalLayout {
-                        alignment: center;
-                        GhostIcon { icon: Icons.edit; clicked => { root.editing-list-name = true; } }
-                    }
-                    if !root.list-builtin: VerticalLayout {
-                        alignment: center;
-                        GhostIcon { icon: Icons.trash; hover-tint: Theme.bad; clicked => { root.delete-list(); } }
-                    }
+            if root.tab == 2 && root.rules-view == 2: Page {
+                vpn-scroll := ScrollView {
                     VerticalLayout {
-                        alignment: center;
-                        Switch { on: root.list-enabled; on-color: root.list-action == 3 ? Theme.zap : Theme.accent; toggled(v) => { root.set-list-enabled(v); } }
-                    }
-                }
-                if !root.list-builtin: Segmented {
-                    items: ["через VPN", "напрямую", "блок"];
-                    current: root.list-action;
-                    changed(i) => { root.set-list-action(i); }
-                }
-
-                HorizontalLayout {
-                    spacing: 8px;
-                    entry-edit := Field {
-                        placeholder-text: root.list-action == 3 ? "rutracker.org, 104.16.0.0/13…" : "vk.com, 10.0.0.0/8, steam.exe…";
-                        accepted(t) => {
-                            root.add-entry(t);
-                            self.text = "";
-                        }
-                    }
-                    IconButton {
-                        icon: Icons.plus;
-                        accent: true;
-                        size: 36px;
-                        clicked => {
-                            root.add-entry(entry-edit.text);
-                            entry-edit.text = "";
-                        }
-                    }
-                }
-                HorizontalLayout {
-                    spacing: 8px;
-                    if root.list-action != 3: Button2 { text: "Программа"; icon: Icons.app; horizontal-stretch: 1; clicked => { root.pick-process(); } }
-                    Button2 { text: "Готовый набор"; icon: Icons.layers; horizontal-stretch: 1; clicked => { root.open-set-picker(); } }
-                }
-                // Своих записей нет (первая строка — уже шапка «Из сборки zapret»).
-                if root.entries.length == 0 || root.entries[0].icon == 5: Hint {
-                    text: root.list-action == 3 ? "Список пуст. Добавь домен, IP, подсеть или готовый набор."
-                        : "Список пуст. Добавь домен, IP, подсеть, программу или готовый набор.";
-                }
-                // Новый пустой список — сразу предлагаем готовый набор.
-                if root.entries.length == 0 && !root.list-builtin: Card {
-                    height: 64px;
-                    background: sta2.has-hover ? Theme.card2 : Theme.card;
-                    animate background { duration: 120ms; }
-                    sta2 := TouchArea { mouse-cursor: pointer; clicked => { root.open-set-picker(); } }
-                    HorizontalLayout {
-                        padding-left: 12px;
-                        padding-right: 12px;
-                        spacing: 12px;
-                        VerticalLayout {
-                            alignment: center;
-                            Rectangle {
-                                width: 34px;
-                                height: 34px;
-                                border-radius: 9px;
-                                background: #ff7a2f22;
-                                Icon { width: 18px; height: 18px; commands: Icons.layers; tint: Theme.accent; }
-                            }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            spacing: 2px;
-                            horizontal-stretch: 1;
-                            Text { text: "Начать с готового набора"; color: Theme.text; font-size: 13.5px; font-weight: 600; }
-                            Text { text: "YouTube, Discord, Telegram и другие сервисы"; color: Theme.dim; font-size: 11px; overflow: elide; }
-                        }
-                        VerticalLayout {
-                            alignment: center;
-                            Icon { width: 16px; height: 16px; commands: Icons.right; tint: Theme.dim; }
-                        }
-                    }
-                }
-                Rectangle {
-                    vertical-stretch: 1;
-                    efl := Flickable {
-                        width: parent.width;
-                        x: 0px;
-                        content-height: evl.preferred-height;
-                        evl := VerticalLayout {
+                        width: vpn-scroll.visible-width;
+                        padding: 16px;
+                        padding-top: 8px;
+                        spacing: 10px;
+                        alignment: start;
+                        Back { text: "Правила"; clicked => { root.rules-view = 0; } }
+                        HorizontalLayout {
+                            spacing: 6px;
                             alignment: start;
-                            for e[i] in root.entries: EntryRow {
-                                item: e;
-                                remove => { root.remove-entry(i); }
-                                toggle => { root.toggle-zap-build(); }
+                            Text { text: "Защита приложений"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                            VerticalLayout {
+                                alignment: center;
+                                InfoDot {
+                                    tip: root.vpn-apps-windows
+                                        ? "При включённом VPN Foxray направляет соединения из списка через туннель, если определил программу."
+                                        : "Правило действует, когда туннель перехватил соединение и определил программу. При выключенном VPN системной блокировки пока нет.";
+                                }
                             }
-                            Rectangle { height: 8px; }
                         }
-                    }
-                    if efl.content-height > efl.height: Rectangle {
-                        x: parent.width + 16px - 7px;
-                        width: 3px;
-                        border-radius: 1.5px;
-                        background: #ffffff2a;
-                        height: max(24px, efl.height * efl.height / efl.content-height);
-                        y: (efl.height - self.height) * (-efl.content-y) / max(1px, efl.content-height - efl.height);
+                        if root.vpn-apps-windows: Card {
+                            IRow {
+                                first: true;
+                                last: true;
+                                icon: Icons.lock;
+                                tint: Theme.vpn;
+                                title: "Блокировать прямые сокеты";
+                                tip: "Пока Foxray запущен, выбранные приложения без VPN не могут подключаться напрямую. Остальные работают как обычно. После полного выхода фильтр снимается. Системный DNS и соединения других процессов могут идти напрямую.";
+                                VerticalLayout { alignment: center; Switch { on: root.vpn-apps-filter; toggled(v) => { root.vpn-apps-filter-toggled(v); } } }
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Button2 {
+                                text: "Выбрать программу";
+                                icon: Icons.app;
+                                primary: true;
+                                horizontal-stretch: 1;
+                                clicked => { root.vpn-app-pick(); }
+                            }
+                            if !root.vpn-apps-windows: Button2 {
+                                text: "По пути";
+                                clicked => { root.vpn-app-manual = !root.vpn-app-manual; }
+                            }
+                        }
+                        if !root.vpn-apps-windows && root.vpn-app-manual: HorizontalLayout {
+                            spacing: 8px;
+                            Field {
+                                text <=> root.vpn-app-input;
+                                placeholder-text: "Полный путь к программе";
+                                accepted(path) => { root.vpn-app-add(path); }
+                            }
+                            Button2 { text: "Добавить"; clicked => { root.vpn-app-add(root.vpn-app-input); } }
+                        }
+                        if root.vpn-apps-status != "": Hint { text: root.vpn-apps-status; bad: true; }
+                        if root.vpn-app-paths.length == 0: Hint { text: "Список приложений пуст."; }
+                        if root.vpn-app-paths.length > 0: Card {
+                            VerticalLayout {
+                                for path[i] in root.vpn-app-paths: IRow {
+                                    first: i == 0;
+                                    last: i == root.vpn-app-paths.length - 1;
+                                    icon: Icons.lock;
+                                    title: path;
+                                    tip: path;
+                                    VerticalLayout {
+                                        alignment: center;
+                                        IconButton { icon: Icons.close; size: 28px; clicked => { root.vpn-app-remove(i); } }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
+
+            // ---------- Правила: один список ----------
+            if root.tab == 2 && root.rules-view == 1: Page {
+                editor-scroll := ScrollView {
+                    VerticalLayout {
+                        width: editor-scroll.visible-width;
+                        padding: 16px;
+                        padding-top: 8px;
+                        spacing: 16px;
+                        alignment: start;
+
+                        Group {
+                            Back {
+                                text: root.list-from-home ? "Главная" : "Правила";
+                                clicked => {
+                                    if (root.list-from-home) { root.tab = 0; }
+                                    root.close-rule-editor();
+                                }
+                            }
+                            HorizontalLayout {
+                                spacing: 6px;
+                                Text {
+                                    text: root.list-draft || root.list-name == "" ? "Новый список" : root.list-name;
+                                    height: 36px;
+                                    font-size: 21px;
+                                    font-weight: 700;
+                                    color: Theme.text;
+                                    horizontal-stretch: 1;
+                                    vertical-alignment: center;
+                                    overflow: elide;
+                                }
+                                if root.list-draft: VerticalLayout {
+                                    alignment: center;
+                                    Button2 {
+                                        text: "Сохранить";
+                                        primary: true;
+                                        available: root.list-can-save;
+                                        clicked => { root.save-list(); }
+                                    }
+                                }
+                                if !root.list-builtin: VerticalLayout {
+                                    alignment: center;
+                                    IconButton {
+                                        icon: Icons.trash;
+                                        danger: true;
+                                        size: 36px;
+                                        border-radius: 10px;
+                                        clicked => { root.delete-list(); }
+                                    }
+                                }
+                            }
+                        }
+
+                        Group {
+                            Section { text: "ПАРАМЕТРЫ СПИСКА"; }
+                            Card {
+                                VerticalLayout {
+                                    if !root.list-builtin: VerticalLayout {
+                                        padding: 10px;
+                                        spacing: 6px;
+                                        Section { text: "Название"; }
+                                        Field {
+                                            inset: true;
+                                            placeholder-text: "Название списка";
+                                            text <=> root.list-name;
+                                            edited(t) => { root.rename-list(t); }
+                                            init => {
+                                                if (root.list-draft) {
+                                                    self.focus();
+                                                    self.select-all();
+                                                }
+                                            }
+                                        }
+                                    }
+                                    IRow {
+                                        first: root.list-builtin;
+                                        last: true;
+                                        icon: root.list-action == 3 ? Icons.bolt : root.list-action == 2 ? Icons.block
+                                            : root.list-action == 1 ? Icons.arrow : Icons.shield;
+                                        tint: root.list-action == 3 ? Theme.zap : root.list-action == 2 ? Theme.bad
+                                            : root.list-action == 1 ? Theme.ok : Theme.vpn;
+                                        title: root.list-enabled ? "Список включён" : "Список выключен";
+                                        tip: !root.list-builtin ? ""
+                                            : root.list-action == 3
+                                                ? "При включённом Zapret эти адреса идут мимо VPN. Готовые наборы поддерживаются. Программы добавляются в другие списки. IP-адреса подхватывают не все стратегии."
+                                                : (root.list-action == 0 ? "Трафик из этого списка идёт через VPN."
+                                                : root.list-action == 1 ? "Трафик из этого списка идёт напрямую."
+                                                : "Соединения из этого списка блокируются.")
+                                                + " Базовый список можно выключить или очистить.";
+                                        VerticalLayout {
+                                            alignment: center;
+                                            Switch {
+                                                on: root.list-enabled;
+                                                on-color: root.list-action == 3 ? Theme.zap : Theme.accent;
+                                                toggled(v) => { root.set-list-enabled(v); }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if !root.list-builtin: Group {
+                            Section { text: "ДЕЙСТВИЕ"; }
+                            Segmented {
+                                items: ["Через VPN", "Напрямую", "Блок"];
+                                equal-widths: true;
+                                current: root.list-action;
+                                changed(i) => { root.set-list-action(i); }
+                            }
+                        }
+
+                        Group {
+                            Section { text: "ДОБАВИТЬ В СПИСОК"; }
+                            Card {
+                                VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 8px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        entry-edit := Field {
+                                            inset: true;
+                                            placeholder-text: root.list-action == 3 ? "Домен, IP или подсеть" : "Домен, IP, подсеть или программа";
+                                            accepted(t) => {
+                                                root.add-entry(t);
+                                                self.text = "";
+                                            }
+                                        }
+                                        IconButton {
+                                            icon: Icons.plus;
+                                            accent: true;
+                                            size: entry-edit.height;
+                                            border-radius: 10px;
+                                            clicked => {
+                                                root.add-entry(entry-edit.text);
+                                                entry-edit.text = "";
+                                            }
+                                        }
+                                    }
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        if root.list-action != 3: Button2 {
+                                            text: "Программа";
+                                            icon: Icons.app;
+                                            raised: true;
+                                            horizontal-stretch: 1;
+                                            clicked => { root.pick-process(); }
+                                        }
+                                        Button2 {
+                                            text: "Готовый набор";
+                                            icon: Icons.layers;
+                                            raised: true;
+                                            horizontal-stretch: 1;
+                                            clicked => { root.open-set-picker(); }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        Group {
+                            Section { text: "ЗАПИСИ"; }
+                            if root.entries.length == 0: Hint {
+                                text: root.list-draft ? "Добавь хотя бы одну запись, чтобы сохранить список." : "Список пока пуст.";
+                            }
+                            if root.entries.length > 0: VerticalLayout {
+                                spacing: 0px;
+                                for e[i] in root.entries: EntryRow {
+                                    item: e;
+                                    remove => { root.remove-entry(i); }
+                                    toggle => { root.toggle-zap-build(); }
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // ---------- Настройки ----------
@@ -2310,21 +2901,6 @@ export component AppWindow inherits Window {
                             VerticalLayout {
                                 IRow {
                                     first: true;
-                                    icon: Icons.lan;
-                                    tint: Theme.ok;
-                                    title: "Не трогать локальную сеть";
-                                    subtitle: "роутер, NAS, принтеры — мимо VPN";
-                                    VerticalLayout { alignment: center; Switch { on: root.lan-bypass; toggled(v) => { root.lan-bypass-toggled(v); } } }
-                                }
-                                IRow {
-                                    icon: Icons.monitor;
-                                    tint: Theme.ok;
-                                    title: "Удалённый доступ напрямую";
-                                    subtitle: root.remote-direct ? "RDP — мимо VPN, на любом порту" : "RDP идёт как всё остальное";
-                                    tip: "Программы удалённого рабочего стола идут мимо VPN — на любом порту:\nWindows: mstsc, «Удалённый рабочий стол»\nLinux: FreeRDP, Remmina, KRDC, GNOME Connections\nи всё, что подключается на порт 3389.\n\nСвой порт (например 19960) — запись port:19960 в списке «Напрямую».";
-                                    VerticalLayout { alignment: center; Switch { on: root.remote-direct; toggled(v) => { root.remote-direct-toggled(v); } } }
-                                }
-                                IRow {
                                     icon: Icons.dns;
                                     tint: Theme.vpn;
                                     title: "Свой DNS-сервер";
@@ -2455,23 +3031,105 @@ export component AppWindow inherits Window {
 
             // ---------- Журнал ----------
             if root.tab == 3 && root.settings-view == 1: Page {
- VerticalLayout {
-                padding: 16px;
-                padding-top: 8px;
-                padding-bottom: 8px;
-                spacing: 10px;
-                Back { text: "Настройки"; clicked => { root.settings-view = 0; } }
-                HorizontalLayout {
-                    Text { text: "Журнал"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; horizontal-stretch: 1; }
-                    Button2 { text: "Очистить"; clicked => { root.clear-log(); } }
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 8px;
+                    padding-bottom: 8px;
+                    spacing: 10px;
+                    Back { text: "Настройки"; clicked => { root.settings-view = 0; } }
+                    HorizontalLayout {
+                        spacing: 6px;
+                        Text { text: "Журнал"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
+                        VerticalLayout {
+                            alignment: center;
+                            InfoDot { tip: "Журнал текущего сеанса. Трафик берётся из снимков открытых соединений sing-box, ошибки — из его сообщений и Foxray. Попытки, заблокированные системой до туннеля, здесь не видны. Время указано в UTC."; }
+                        }
+                        Rectangle { horizontal-stretch: 1; }
+                        Button2 { text: "Копировать"; clicked => { root.copy-log(); } }
+                        Button2 { text: "Очистить"; clicked => { root.clear-log(); } }
+                    }
+                    Field {
+                        text: root.log-query;
+                        placeholder-text: "Поиск по программе, адресу или сообщению";
+                        edited(t) => {
+                            root.log-query = t;
+                            root.log-filter-changed();
+                        }
+                    }
+                    Segmented {
+                        items: ["Все", "Трафик", "Сбои", "Система"];
+                        current: root.log-filter;
+                        changed(i) => {
+                            root.log-filter = i;
+                            root.log-filter-changed();
+                        }
+                    }
+                    HorizontalLayout {
+                        Text { text: "Группировать по приложениям"; color: Theme.muted; font-size: 12px; vertical-alignment: center; horizontal-stretch: 1; }
+                        Switch {
+                            on: root.log-grouped;
+                            toggled(v) => {
+                                root.log-grouped = v;
+                                root.log-filter-changed();
+                            }
+                        }
+                    }
+                    if root.log-rows.length == 0: VerticalLayout {
+                        vertical-stretch: 1;
+                        alignment: center;
+                        Text { text: "Нет записей для выбранных фильтров"; color: Theme.muted; horizontal-alignment: center; wrap: word-wrap; }
+                    }
+                    if root.log-rows.length > 0: log-scroll := ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            width: log-scroll.visible-width;
+                            spacing: 4px;
+                            alignment: start;
+                            for row in root.log-rows: VerticalLayout {
+                                spacing: 4px;
+                                if row.header != "": Section { text: row.header; overflow: elide; }
+                                Card {
+                                    VerticalLayout {
+                                        padding: 9px;
+                                        spacing: 5px;
+                                        Rectangle {
+                                            height: 38px;
+                                            HorizontalLayout {
+                                                spacing: 8px;
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    horizontal-stretch: 1;
+                                                    min-width: 0px;
+                                                    Text { text: row.title; color: Theme.text; font-size: 13px; overflow: elide; }
+                                                    Text { text: row.subtitle; color: Theme.dim; font-size: 11px; overflow: elide; }
+                                                }
+                                                VerticalLayout {
+                                                    alignment: center;
+                                                    spacing: 3px;
+                                                    HorizontalLayout {
+                                                        alignment: end;
+                                                        Chip { text: row.label; font-size: 10px; tint: row.kind == 3 ? Theme.bad : row.kind == 2 ? Theme.warn : row.kind == 1 ? Theme.vpn : transparent; }
+                                                    }
+                                                    Text { text: row.time; color: Theme.muted; font-size: 10px; horizontal-alignment: right; }
+                                                }
+                                            }
+                                            TouchArea {
+                                                mouse-cursor: pointer;
+                                                clicked => { root.expanded-log = root.expanded-log == row.id ? "" : row.id; }
+                                            }
+                                        }
+                                        if root.expanded-log == row.id: Text {
+                                            text: row.details == "" ? row.title + "\n" + row.subtitle : row.details;
+                                            color: Theme.muted;
+                                            font-size: 11px;
+                                            wrap: word-wrap;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
-                Area {
-                    vertical-stretch: 1;
-                    read-only: true;
-                    font-size: 11px;
-                    text: root.log-text;
-                }
-            }
             }
 
             // ---------- Обновление ----------
@@ -2692,7 +3350,7 @@ export component AppWindow inherits Window {
                                     height: 34px;
                                     border-radius: 10px;
                                     background: #a970ff24;
-                                    Icon { width: 17px; height: 17px; commands: Icons.bolt; tint: Theme.zap; }
+                                    Icon { width: 17px; height: 17px; commands: !root.zapret-installed && !root.zapret-busy ? Icons.block : Icons.bolt; tint: Theme.zap; }
                                 }
                             }
                             VerticalLayout {
@@ -2701,15 +3359,16 @@ export component AppWindow inherits Window {
                                 horizontal-stretch: 1;
                                 min-width: 0px;
                                 Text { text: root.zapret-home-title; font-size: 16px; font-weight: 700; color: Theme.text; overflow: elide; }
-                                Text {
-                                    text: root.zapret-enabled && !root.zapret-home-bad ? "Discord с голосом, YouTube и твой список — мимо VPN"
-                                        : root.zapret-enabled ? root.zapret-home-sub : "Discord и YouTube без VPN";
+                                if root.zapret-busy: ZapretInstallProgress { stage: root.zapret-install-stage; percent: root.zapret-install-percent; }
+                                if !root.zapret-busy: Text {
+                                    text: root.zapret-can-toggle && root.zapret-enabled && !root.zapret-home-bad
+                                        ? "Discord с голосом, YouTube и твой список — мимо VPN" : root.zapret-home-sub;
                                     font-size: 11px;
                                     color: root.zapret-home-bad ? #ff9a90 : Theme.muted;
                                     overflow: elide;
                                 }
                             }
-                            VerticalLayout {
+                            if root.zapret-can-toggle: VerticalLayout {
                                 alignment: center;
                                 Switch { h: 24px; on: root.zapret-enabled; on-color: Theme.zap; toggled(v) => { root.zapret-toggled(v); } }
                             }
@@ -2755,7 +3414,7 @@ export component AppWindow inherits Window {
                             border-radius: 10px;
                             background: zta.has-hover ? #b788ff : Theme.zap;
                             animate background { duration: 120ms; }
-                            zta := TouchArea { mouse-cursor: pointer; clicked => { root.zapret-test(); } }
+                            zta := TouchArea { enabled: !root.zapret-busy; mouse-cursor: pointer; clicked => { root.zapret-test(); } }
                             HorizontalLayout {
                                 alignment: center;
                                 spacing: 6px;
@@ -2819,7 +3478,7 @@ export component AppWindow inherits Window {
                                     background: Theme.zap;
                                 }
                                 zra := TouchArea {
-                                    enabled: z.header || !root.zapret-testing;
+                                    enabled: z.header || (!root.zapret-testing && !root.zapret-busy);
                                     mouse-cursor: pointer;
                                     clicked => {
                                         if (z.header) { root.zapret-toggle-more(); } else { root.zapret-select(z.index); }
@@ -2870,10 +3529,11 @@ export component AppWindow inherits Window {
                                     VerticalLayout {
                                         alignment: center;
                                         Button2 {
-                                            text: root.zapret-busy ? "Скачиваю…" : !root.zapret-installed ? "Скачать" : root.zapret-update ? "Обновить" : "Проверить";
+                                            text: root.zapret-busy ? "Подождите…" : !root.zapret-installed ? "Установить" : root.zapret-update ? "Обновить" : "Проверить";
                                             raised: true;
                                             primary: !root.zapret-installed || root.zapret-update;
-                                            clicked => { if !root.zapret-busy { root.zapret-download(); } }
+                                            available: !root.zapret-busy && !root.zapret-testing;
+                                            clicked => { root.zapret-download(); }
                                         }
                                     }
                                 }
@@ -2913,6 +3573,7 @@ export component AppWindow inherits Window {
                     icon: Icons.power;
                     active: root.tab == 0;
                     clicked => {
+                        if (root.tab == 2 && root.rules-view == 1) { root.close-rule-editor(); }
                         if (root.home-view != 0) { root.close-conns(); }
                         root.tab = 0;
                     }
@@ -2922,6 +3583,7 @@ export component AppWindow inherits Window {
                     icon: Icons.servers;
                     active: root.tab == 1;
                     clicked => {
+                        if (root.tab == 2 && root.rules-view == 1) { root.close-rule-editor(); }
                         root.servers-view = 0;
                         root.tab = 1;
                     }
@@ -2931,8 +3593,8 @@ export component AppWindow inherits Window {
                     icon: Icons.rules;
                     active: root.tab == 2;
                     clicked => {
+                        if (root.rules-view == 1) { root.close-rule-editor(); }
                         root.rules-view = 0;
-                        root.editing-list-name = false;
                         root.list-from-home = false;
                         root.tab = 2;
                     }
@@ -2942,6 +3604,7 @@ export component AppWindow inherits Window {
                     icon: Icons.gear;
                     active: root.tab == 3;
                     clicked => {
+                        if (root.tab == 2 && root.rules-view == 1) { root.close-rule-editor(); }
                         root.settings-view = 0;
                         root.zapret-from-home = false;
                         root.tab = 3;
@@ -2972,36 +3635,6 @@ export component AppWindow inherits Window {
         drop-shadow-blur: 12px;
         drop-shadow-color: #0008;
         tt := Text { text: root.toast; color: Theme.text; font-size: 12.5px; }
-    }
-
-    // ================= Подсказка «i» =================
-    if Tip.text != "": Rectangle {
-        // Tip.x/Tip.y — от угла окна, а эта рамка сдвинута на поля под тень.
-        property <length> pw: root.width - 2 * root.pad;
-        property <length> ph: root.height - 2 * root.pad;
-        property <length> tx: Tip.x - root.pad;
-        property <length> ty: Tip.y - root.pad;
-        property <length> w: min(300px, self.pw - 32px);
-        width: self.w;
-        height: tipt.preferred-height + 20px;
-        x: max(16px, min(self.tx - self.w / 2, self.pw - self.w - 16px));
-        // Не влезает снизу — показываем над значком.
-        y: self.ty + 6px + self.height < self.ph - 8px ? self.ty + 6px : max(8px, self.ty - 24px - self.height);
-        border-radius: 10px;
-        background: #2b313c;
-        border-width: 1px;
-        border-color: #39404d;
-        drop-shadow-blur: 14px;
-        drop-shadow-color: #000a;
-        tipt := Text {
-            x: 12px;
-            y: 10px;
-            width: parent.width - 24px;
-            text: Tip.text;
-            color: Theme.text;
-            font-size: 12px;
-            wrap: word-wrap;
-        }
     }
 
     // ================= Панель «Добавить» =================
@@ -3071,80 +3704,67 @@ export component AppWindow inherits Window {
         }
     }
 
+    if root.network-details: PickerPanel {
+        title: "Сведения о сети";
+        close => { Tip.text = ""; root.network-details = false; }
+
+        PickerScrollList {
+            spacing: 10px;
+            NetworkAddressGroup {
+                title: "Внешний IP";
+                NetworkAddressRow { value: root.public-ip; flag: root.public-ip-flag; }
+            }
+            NetworkAddressGroup {
+                title: "Внутренний IP";
+                tip: root.state == 2 ? "IPv4 виртуального адаптера Foxray." : "Локальный адрес, который система выбирает для выхода в интернет.";
+                NetworkAddressRow { value: root.internal-ip; }
+            }
+            NetworkAddressGroup {
+                title: "Обнаруженные DNS";
+                tip: "Резолверы, которые ipleak.net увидел во время проверки. Страна и город или регион определяются по IP. У браузеров и других приложений могут быть свои настройки DNS.";
+                if root.detected-dns.length == 0: NetworkAddressRow { value: root.dns-status; }
+                for resolver in root.detected-dns: NetworkAddressRow {
+                    value: resolver.value;
+                    caption: resolver.caption;
+                }
+            }
+        }
+    }
+
     // ================= Выбор готового набора =================
-    if root.picking-set: Rectangle {
-        background: #000000a0;
-        opacity: 0;
-        init => { self.opacity = 1; }
-        animate opacity { duration: 160ms; }
-        TouchArea { clicked => { root.close-set-picker(); } }
-        Rectangle {
-            x: 16px;
-            y: 50px;
-            width: parent.width - 32px;
-            height: parent.height - 100px;
-            border-radius: 14px;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.line;
-            TouchArea { }
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                HorizontalLayout {
-                    Text { text: "Готовые наборы"; font-size: 15px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                    GhostIcon { icon: Icons.close; clicked => { root.close-set-picker(); } }
+    if root.picking-set: PickerPanel {
+        title: "Готовые наборы";
+        icon: Icons.layers;
+        search-placeholder: "Поиск сервиса…";
+        search(t) => { root.set-filter(t); }
+        close => { root.close-set-picker(); }
+
+        if root.set-rows.length == 0: VerticalLayout {
+            alignment: center;
+            vertical-stretch: 1;
+            Text { text: "Наборы не найдены"; color: Theme.muted; horizontal-alignment: center; }
+        }
+        if root.set-rows.length > 0: PickerScrollList {
+            for r in root.set-rows: Rectangle {
+                height: r.kind == 0 ? 28px : 50px;
+                if r.kind == 0: Text {
+                    x: 2px;
+                    width: parent.width - 2px;
+                    vertical-alignment: center;
+                    text: r.title;
+                    color: Theme.dim;
+                    font-size: 11px;
+                    font-weight: 600;
+                    overflow: elide;
                 }
-                Field {
-                    placeholder-text: "Поиск сервиса…";
-                    edited(t) => { root.set-filter(t); }
+                if r.kind == 1: PickerOption {
+                    title: r.title;
+                    subtitle: r.sub;
+                    icon: Icons.layers;
+                    action-icon: Icons.plus;
+                    selected: r.added;
+                    clicked => { root.set-chosen(r.index); }
                 }
-                ListView {
-                    vertical-stretch: 1;
-                    for r in root.set-rows: Rectangle {
-                        height: r.kind == 0 ? 30px : 44px;
-                        border-radius: 8px;
-                        background: r.kind == 1 && sra.has-hover ? Theme.card2 : transparent;
-                        animate background { duration: 120ms; }
-                        sra := TouchArea {
-                            enabled: r.kind == 1;
-                            mouse-cursor: pointer;
-                            clicked => { root.set-chosen(r.index); }
-                        }
-                        if r.kind == 0: Text {
-                            x: 10px;
-                            y: parent.height - self.height - 4px;
-                            text: r.title;
-                            color: Theme.dim;
-                            font-size: 11px;
-                        }
-                        if r.kind == 1: HorizontalLayout {
-                            padding-left: 10px;
-                            padding-right: 10px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                alignment: center;
-                                horizontal-stretch: 1;
-                                Text { text: r.title; color: Theme.text; font-size: 13px; overflow: elide; }
-                                Text { text: r.sub; color: Theme.dim; font-size: 10.5px; overflow: elide; }
-                            }
-                            VerticalLayout {
-                                alignment: center;
-                                Rectangle {
-                                    width: 22px;
-                                    height: 22px;
-                                    border-radius: 11px;
-                                    background: r.added ? Theme.accent : transparent;
-                                    border-width: r.added ? 0px : 1.5px;
-                                    border-color: #3a414d;
-                                    animate background { duration: 120ms; }
-                                    if r.added: Icon { width: 14px; height: 14px; stroke-width: 2.4px; commands: Icons.check; tint: white; }
-                                }
-                            }
-                        }
-                    }
-                }
-                Hint { text: "Нажми ещё раз, чтобы убрать набор из списка. Наборы скачиваются сами и обновляются раз в неделю."; }
             }
         }
     }
@@ -3211,56 +3831,64 @@ export component AppWindow inherits Window {
         }
     }
 
-    if root.picking: Rectangle {
-        background: #000000a0;
-        opacity: 0;
-        init => { self.opacity = 1; }
-        animate opacity { duration: 160ms; }
-        TouchArea { clicked => { root.close-picker(); } }
-        Rectangle {
-            x: 16px;
-            y: 50px;
-            width: parent.width - 32px;
-            height: parent.height - 100px;
-            border-radius: 14px;
-            background: Theme.panel;
-            border-width: 1px;
-            border-color: Theme.line;
-            TouchArea { }
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-                HorizontalLayout {
-                    Text { text: "Запущенные программы"; font-size: 15px; font-weight: 600; color: Theme.text; horizontal-stretch: 1; vertical-alignment: center; }
-                    GhostIcon { icon: Icons.close; clicked => { root.close-picker(); } }
-                }
-                Field {
-                    placeholder-text: "Поиск…";
-                    edited(t) => { root.process-filter(t); }
-                }
-                ListView {
-                    vertical-stretch: 1;
-                    for p in root.processes: Rectangle {
-                        height: 36px;
-                        border-radius: 8px;
-                        background: pta.has-hover ? Theme.card2 : transparent;
-                        animate background { duration: 120ms; }
-                        pta := TouchArea {
-                            mouse-cursor: pointer;
-                            clicked => { root.process-chosen(p); }
-                        }
-                        HorizontalLayout {
-                            padding-left: 10px;
-                            spacing: 10px;
-                            VerticalLayout {
-                                alignment: center;
-                                Icon { width: 15px; height: 15px; commands: Icons.app; tint: Theme.muted; }
-                            }
-                            Text { text: p; color: Theme.text; vertical-alignment: center; }
-                        }
-                    }
-                }
+    if root.picking: PickerPanel {
+        title: root.process-picker-paths ? "Выбрать программу" : "Запущенные программы";
+        icon: Icons.app;
+        search-placeholder: root.process-picker-paths ? "Имя или путь к программе" : "Имя программы";
+        browse-text: !root.process-picker-paths || !root.vpn-apps-file-picker ? ""
+            : root.vpn-apps-windows ? "Выбрать в проводнике" : "Выбрать файл";
+        browse-pending: root.vpn-app-browse-pending;
+        search(t) => { root.process-filter(t); }
+        browse => { root.vpn-app-browse(); }
+        close => { root.close-picker(); }
+
+        if root.process-picker-loading || root.processes.length == 0: VerticalLayout {
+            alignment: center;
+            vertical-stretch: 1;
+            Text {
+                text: root.process-picker-loading ? "Загружаю программы…" : "Программы не найдены";
+                color: Theme.muted;
+                horizontal-alignment: center;
             }
+        }
+        if !root.process-picker-loading && root.processes.length > 0: PickerScrollList {
+            for p in root.processes: PickerOption {
+                title: p.name;
+                subtitle: p.path;
+                icon: Icons.app;
+                action-icon: Icons.plus;
+                clicked => { root.process-chosen(p.name, p.path); }
+            }
+        }
+    }
+
+    // Подсказки из модальных окон рисуются поверх остальных слоёв.
+    if Tip.text != "": Rectangle {
+        // Tip.x/Tip.y — от угла окна, а эта рамка сдвинута на поля под тень.
+        property <length> pw: root.width - 2 * root.pad;
+        property <length> ph: root.height - 2 * root.pad;
+        property <length> tx: Tip.x - root.pad;
+        property <length> ty: Tip.y - root.pad;
+        property <length> w: min(300px, self.pw - 32px);
+        width: self.w;
+        height: tipt.preferred-height + 20px;
+        x: max(16px, min(self.tx - self.w / 2, self.pw - self.w - 16px));
+        // Не влезает снизу — показываем над значком.
+        y: self.ty + 6px + self.height < self.ph - 8px ? self.ty + 6px : max(8px, self.ty - 24px - self.height);
+        border-radius: 10px;
+        background: #2b313c;
+        border-width: 1px;
+        border-color: #39404d;
+        drop-shadow-blur: 14px;
+        drop-shadow-color: #000a;
+        tipt := Text {
+            x: 12px;
+            y: 10px;
+            width: parent.width - 24px;
+            text: Tip.text;
+            color: Theme.text;
+            font-size: 12px;
+            wrap: word-wrap;
         }
     }
     }

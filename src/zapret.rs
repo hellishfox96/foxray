@@ -468,6 +468,19 @@ pub fn write_user_lists(dir: &Path, lists: &UserLists) -> (PathBuf, PathBuf) {
 
 // ---------------------------------------------------------------- запуск winws
 
+#[cfg(windows)]
+pub(crate) fn winws_arg<'a>(arg: &'a str, dir: &Path) -> std::borrow::Cow<'a, str> {
+    let Some((option, value)) = arg.split_once('=') else { return arg.into() };
+    let Ok(path) = Path::new(value).strip_prefix(dir) else { return arg.into() };
+    if path.starts_with("bin") || path.starts_with("lists") {
+        // Cygwin разбирает апострофы в незаключённых в кавычки путях.
+        // Рабочая папка winws — bin, поэтому общий путь до сборки не нужен.
+        let path = path.to_string_lossy().replace('/', "\\");
+        return format!(r"{option}=..\{path}").into();
+    }
+    arg.into()
+}
+
 #[cfg(not(target_os = "linux"))]
 pub struct Winws {
     child: Child,
@@ -477,14 +490,29 @@ pub struct Winws {
 impl Winws {
     /// Запустить winws.exe со стратегией. on_log — строки его вывода (ошибки и т. п.).
     pub fn start(dir: &Path, args: &[String], on_log: impl Fn(String) + Send + Sync + 'static) -> Result<Self, String> {
+        tcp_timestamps();
+        Self::spawn(dir, args, on_log)
+    }
+
+    #[cfg(windows)]
+    pub fn start_probe(dir: &Path, args: &[String]) -> Result<Self, String> {
+        Self::spawn(dir, args, |_| {})
+    }
+
+    fn spawn(dir: &Path, args: &[String], on_log: impl Fn(String) + Send + Sync + 'static) -> Result<Self, String> {
         let bin = dir.join("bin");
         let exe = bin.join("winws.exe");
         if !exe.exists() {
             return Err(format!("нет {}", exe.display()));
         }
-        tcp_timestamps();
         let mut cmd = Command::new(&exe);
-        cmd.args(args).current_dir(&bin).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(windows)]
+        for arg in args {
+            cmd.arg(&*winws_arg(arg, dir));
+        }
+        #[cfg(not(windows))]
+        cmd.args(args);
+        cmd.current_dir(&bin).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
         crate::sys::hide_window(&mut cmd);
         let mut child = cmd.spawn().map_err(|e| format!("winws не запустился: {e}"))?;
         // winws умрёт вместе с Foxray, даже при падении.
@@ -494,24 +522,30 @@ impl Winws {
             crate::winjob::bind(child.as_raw_handle() as _);
         }
         let on_log = std::sync::Arc::new(on_log);
-        let pipes: Vec<Box<dyn Read + Send>> =
-            vec![Box::new(child.stdout.take().unwrap()), Box::new(child.stderr.take().unwrap())];
-        for pipe in pipes {
+        let pipes: [Box<dyn Read + Send>; 2] =
+            [Box::new(child.stderr.take().unwrap()), Box::new(child.stdout.take().unwrap())];
+        let readers = pipes.map(|pipe| {
             let log = on_log.clone();
             std::thread::spawn(move || {
+                let mut last = None;
                 for line in BufReader::new(pipe).lines().map_while(Result::ok) {
                     let l = line.trim();
                     if !l.is_empty() {
-                        log(l.to_string());
+                        let line = l.to_string();
+                        log(line.clone());
+                        last = Some(line);
                     }
                 }
-            });
-        }
+                last
+            })
+        });
         let mut w = Self { child };
         // Неверные параметры winws видны сразу: процесс завершается.
         std::thread::sleep(Duration::from_millis(300));
         if let Some(code) = w.exited() {
-            return Err(format!("winws сразу завершился (код {code}) — подробности в журнале"));
+            let [stderr, stdout] = readers.map(|reader| reader.join().ok().flatten());
+            let message = stderr.or(stdout).map(|line| format!(": {line}")).unwrap_or_default();
+            return Err(format!("winws сразу завершился (код {code}){message}"));
         }
         Ok(w)
     }
@@ -643,16 +677,41 @@ pub fn latest_version() -> Result<String, String> {
     Ok(v)
 }
 
+#[derive(Clone, Copy)]
+pub enum InstallProgress {
+    Downloading(Option<u8>),
+    Installing,
+}
+
 /// Скачать сборку и разложить в dir. Свои списки (*-user.txt, наш файл исключений) сохраняются.
 /// winws перед этим нужно остановить — иначе файлы заняты.
-pub fn download(dir: &Path, version: &str) -> Result<(), String> {
+pub fn download(dir: &Path, version: &str, mut progress: impl FnMut(InstallProgress)) -> Result<(), String> {
+    const LIMIT: u64 = 64 * 1024 * 1024;
     let url = format!("{REPO_DL}/{version}/zapret-discord-youtube-{version}.zip");
+    progress(InstallProgress::Downloading(None));
     let resp = agent().get(&url).call().map_err(|e| format!("не скачалось: {e}"))?;
+    let total = resp.header("Content-Length").and_then(|s| s.parse::<u64>().ok()).filter(|&n| n > 0);
+    let mut reader = resp.into_reader().take(LIMIT + 1);
     let mut data = Vec::new();
-    resp.into_reader()
-        .take(64 * 1024 * 1024)
-        .read_to_end(&mut data)
-        .map_err(|e| format!("не скачалось: {e}"))?;
+    let mut chunk = [0; 64 * 1024];
+    let mut last_percent = None;
+    loop {
+        let count = reader.read(&mut chunk).map_err(|e| format!("не скачалось: {e}"))?;
+        if count == 0 {
+            break;
+        }
+        data.extend_from_slice(&chunk[..count]);
+        if data.len() as u64 > LIMIT {
+            return Err("архив сборки больше 64 МБ".into());
+        }
+        let percent = total.map(|n| (data.len() as u64 * 100 / n).min(100) as u8);
+        if percent != last_percent {
+            last_percent = percent;
+            progress(InstallProgress::Downloading(percent));
+        }
+    }
+
+    progress(InstallProgress::Installing);
 
     let parent = dir.parent().ok_or("нет папки программы")?;
     let tmp = parent.join(format!("{FOLDER}.new"));
@@ -818,6 +877,23 @@ pub fn check_all() -> Score {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(windows)]
+    #[test]
+    fn winws_ignores_apostrophes_in_installation_directory() {
+        let dir = std::path::Path::new(r"D:\Project's\Рабочая папка\zapret");
+        for (option, bundled_file, expected) in [
+            ("--hostlist", r"lists\list-general.txt", r"..\lists\list-general.txt"),
+            ("--ipset-exclude", r"lists\ipset-exclude-foxray.txt", r"..\lists\ipset-exclude-foxray.txt"),
+            ("--dpi-desync-fake-quic", r"bin\sample.bin", r"..\bin\sample.bin"),
+        ] {
+            let original = format!("{option}={}", dir.join(bundled_file).display());
+            assert_eq!(super::winws_arg(&original, dir), format!("{option}={expected}"));
+        }
+        for arg in ["--new", "--wf-tcp=80,443", "--hostlist=C:/other/list.txt"] {
+            assert_eq!(super::winws_arg(arg, dir), arg);
+        }
+    }
+
     use super::*;
 
     #[test]

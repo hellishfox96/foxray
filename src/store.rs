@@ -36,6 +36,8 @@ pub struct AppSettings {
     pub lan_bypass: bool,
     /// Удалённый рабочий стол (RDP) мимо VPN.
     pub remote_direct: bool,
+    pub vpn_only_apps: Vec<String>,
+    pub vpn_only_wfp: bool,
     pub selected: Option<usize>,
     /// Подключаться сразу при запуске программы.
     pub connect_on_start: bool,
@@ -52,6 +54,8 @@ pub struct AppSettings {
     pub zapret_enabled: bool,
     /// Стратегия zapret — имя .bat без расширения: «general (ALT3)».
     pub zapret_strategy: String,
+    /// Требуется первый успешный подбор после установки сборки из Foxray.
+    pub zapret_needs_strategy: bool,
     /// Результаты последней проверки стратегий: стратегия → «7/7 · 180 мс».
     pub zapret_results: std::collections::BTreeMap<String, String>,
     /// Включать zapret при запуске Foxray (если был включён при выходе). Выкл — после запуска zapret выключен.
@@ -91,7 +95,7 @@ impl Favorite {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { lan_bypass: true, remote_direct: true, selected: None, connect_on_start: false, subscriptions: Vec::new(), tray_hint_shown: false, close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_strategy: "general".into(), zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
+        Self { lan_bypass: true, remote_direct: true, vpn_only_apps: Vec::new(), vpn_only_wfp: false, selected: None, connect_on_start: false, subscriptions: Vec::new(), tray_hint_shown: false, close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_strategy: "general".into(), zapret_needs_strategy: false, zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
     }
 }
 
@@ -138,10 +142,13 @@ impl Store {
     }
 
     pub fn load_settings(&self) -> AppSettings {
+        self.read_settings().unwrap_or_default()
+    }
+
+    pub fn read_settings(&self) -> Option<AppSettings> {
         std::fs::read_to_string(self.path("settings.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or_default()
     }
 
     pub fn save_settings(&self, s: &AppSettings) -> std::io::Result<()> {
@@ -150,8 +157,23 @@ impl Store {
 }
 
 /// Запись через временный файл, чтобы не потерять данные при сбое.
-fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str) -> std::io::Result<()> {
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, text)?;
     std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AppSettings;
+
+    #[test]
+    fn old_settings_load_without_the_restart_toggle() {
+        let old = r#"{"connect_on_start":true,"protect_rule_restart":false,"vpn_only_wfp":true}"#;
+        let settings: AppSettings = serde_json::from_str(old).unwrap();
+        let saved = serde_json::to_string(&settings).unwrap();
+        assert!(!saved.contains("protect_rule_restart"));
+        assert!(settings.connect_on_start);
+        assert!(settings.vpn_only_wfp);
+    }
 }

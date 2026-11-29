@@ -482,8 +482,21 @@ pub fn describe(raw: &str) -> Result<String, String> {
 }
 
 impl Rules {
+    /// Добавить заполненный черновик после успешной записи файла.
+    pub fn save_new_list(&mut self, path: &str, draft: &RuleList) -> Result<bool, String> {
+        if draft.name.trim().is_empty() || draft.entries.is_empty() {
+            return Ok(false);
+        }
+        let mut updated = self.clone();
+        updated.lists.push(draft.clone());
+        updated.save(path)?;
+        *self = updated;
+        Ok(true)
+    }
+
     pub fn save(&self, path: &str) -> Result<(), String> {
         let text = serde_json::to_string_pretty(self).unwrap();
-        std::fs::write(path, text).map_err(|e| format!("{path}: {e}"))
+        crate::store::write_atomic(std::path::Path::new(path), &text)
+            .map_err(|e| format!("{path}: {e}"))
     }
 }

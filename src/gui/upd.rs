@@ -17,7 +17,7 @@ pub(super) struct UpdState {
 
 pub(super) fn setup(ui: &AppWindow) {
     update::cleanup_old();
-    ui.set_app_version(update::VERSION.into());
+    ui.set_app_version(foxray::BUILD_VERSION.into());
 
     let w = ui.as_weak();
     ui.on_update_check(move || check(&w.unwrap(), false));
@@ -110,6 +110,7 @@ fn check(ui: &AppWindow, quiet: bool) {
                     Err(_) if quiet => {}
                     Err(e) => {
                         app.upd.bad = true;
+                        app.log.system(LogKind::Error, "Обновление", e.clone());
                         app.upd.status = e;
                     }
                 }
@@ -151,6 +152,7 @@ fn install(ui: &AppWindow) {
                         app.upd.busy = false;
                         app.upd.bad = true;
                         app.upd.status = format!("не получилось: {e}");
+                        app.log.system(LogKind::Error, "Обновление", format!("Не удалось установить обновление: {e}"));
                     });
                     refresh(&ui);
                 }

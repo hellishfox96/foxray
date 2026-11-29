@@ -18,9 +18,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCHITTEST, WS_CAPTION, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_SYSMENU, WS_THICKFRAME,
 };
 
-// Размеры в логических пикселях (как в .slint).
-static WIDTH: AtomicI32 = AtomicI32::new(380);
-static HEIGHT: AtomicI32 = AtomicI32::new(720);
+// Размеры из .slint заполняются до установки обработчика окна.
+static WIDTH: AtomicI32 = AtomicI32::new(0);
+static HEIGHT: AtomicI32 = AtomicI32::new(0);
 static CAPTION: AtomicI32 = AtomicI32::new(32);
 static BUTTONS: AtomicI32 = AtomicI32::new(92);
 static INSTALLED: AtomicIsize = AtomicIsize::new(0);

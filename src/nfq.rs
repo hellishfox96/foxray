@@ -138,11 +138,11 @@ fn send(out: &Arc<Mutex<std::io::Stdout>>, v: serde_json::Value) {
     let _ = o.flush();
 }
 
-fn find_tool(name: &str) -> Option<std::path::PathBuf> {
+pub(crate) fn find_tool(name: &str) -> Option<std::path::PathBuf> {
     ["/usr/sbin", "/sbin", "/usr/bin", "/bin"].iter().map(|d| Path::new(d).join(name)).find(|p| p.exists())
 }
 
-fn nft(script: &str) -> Result<(), String> {
+pub(crate) fn nft(script: &str) -> Result<(), String> {
     let nft = find_tool("nft").ok_or("нет программы nft (пакет nftables)")?;
     let mut c = Command::new(nft)
         .args(["-f", "-"])

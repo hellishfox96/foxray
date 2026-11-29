@@ -6,8 +6,14 @@ use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
+#[cfg(windows)]
+#[path = "zap_background.rs"]
+mod background;
+
 #[derive(Default)]
 pub(super) struct ZapState {
+    #[cfg(windows)]
+    background: background::State,
     /// Запущенный нами winws.exe.
     winws: Option<zapret::Winws>,
     /// Адреса VPN-сервера — zapret их не трогает.
@@ -306,10 +312,14 @@ pub(super) fn setup(ui: &AppWindow) {
     if !zapret::supported() {
         return;
     }
+    #[cfg(windows)]
+    background::setup(ui);
 
-    // «Включать при запуске» выключено — после запуска zapret выключен (до явного включения).
+    let installed = zapret::installed(&zdir());
     with_app(|app| {
-        if !app.settings.zapret_autostart && app.settings.zapret_enabled {
+        if app.settings.zapret_enabled
+            && (!installed || app.settings.zapret_needs_strategy || !app.settings.zapret_autostart)
+        {
             app.settings.zapret_enabled = false;
             let _ = app.store.save_settings(&app.settings);
         }
@@ -328,14 +338,17 @@ pub(super) fn setup(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_zapret_toggled(move |on| {
         let ui = w.unwrap();
+        if ui.get_zapret_busy() || ui.get_zapret_testing() || ui.get_zapret_needs_strategy()
+            || (on && !zapret::installed(&zdir()))
+        {
+            refresh(&ui);
+            return;
+        }
         with_app(|app| {
             app.settings.zapret_enabled = on;
             app.zap.refused = false; // явное действие — можно снова спросить пароль (Linux)
             let _ = app.store.save_settings(&app.settings);
         });
-        if on && !zapret::installed(&zdir()) {
-            set_status("Сначала скачай сборку zapret — кнопка «Скачать» выше.", true);
-        }
         apply(&ui);
         // Списки zapret идут «напрямую» только при включённом zapret — нужен новый конфиг.
         if with_app(|app| app.runner.is_some()) {
@@ -434,7 +447,10 @@ pub(super) fn setup(ui: &AppWindow) {
     });
 
     let w = ui.as_weak();
-    ui.on_zapret_test(move || start_test(&w.unwrap()));
+    ui.on_zapret_test(move || {
+        with_app(|app| app.zap.refused = false);
+        start_test(&w.unwrap());
+    });
 
     ui.on_zapret_cancel_test(move || {
         with_app(|app| {
@@ -480,11 +496,14 @@ pub(super) fn refresh(ui: &AppWindow) {
     with_app(|app| {
         let z = &app.zap;
         let running = z.winws.is_some();
+        #[cfg(windows)]
+        ui.set_zapret_suggestion(z.background.suggestion().into());
         let sel = &app.settings.zapret_strategy;
         let sel_title = zapret::title_of(sel);
         ui.set_zapret_enabled(app.settings.zapret_enabled);
         ui.set_zapret_autostart(app.settings.zapret_autostart);
         ui.set_zapret_installed(installed);
+        ui.set_zapret_needs_strategy(installed && app.settings.zapret_needs_strategy);
         let update = matches!((&z.latest, &version), (Some(l), Some(v)) if l != v);
         ui.set_zapret_update(update);
         ui.set_zapret_info(
@@ -505,14 +524,18 @@ pub(super) fn refresh(ui: &AppWindow) {
         ui.set_zapret_testing(z.cancel.is_some());
         ui.set_zapret_progress(z.progress.clone().into());
         ui.set_zapret_short(
-            if z.cancel.is_some() {
+            if z.busy {
+                "установка сборки…".to_string()
+            } else if z.cancel.is_some() {
                 "подбираю стратегию…".to_string()
+            } else if !installed {
+                "не установлен".to_string()
+            } else if app.settings.zapret_needs_strategy {
+                "нужно подобрать стратегию".to_string()
             } else if !app.settings.zapret_enabled {
                 "выключен".to_string()
             } else if running {
                 format!("работает · {sel_title}")
-            } else if !installed {
-                "включён, но сборка не скачана".to_string()
             } else {
                 "включён, но не запущен".to_string()
             }
@@ -605,15 +628,21 @@ pub(super) fn refresh(ui: &AppWindow) {
         ui.set_game_rows(ModelRc::new(VecModel::from(game_rows)));
 
         // Плитка на главной.
-        let (title, sub, bad) = if z.cancel.is_some() {
+        let (title, sub, bad) = if z.busy {
+            ("Установка Zapret".to_string(), String::new(), false)
+        } else if z.cancel.is_some() {
             let sub = if z.test_title.is_empty() { "Проверяю, что открывается без zapret…".to_string() } else { format!("Проверяю {}…", z.test_title) };
             ("Подбор стратегии".to_string(), sub, false)
+        } else if !installed {
+            let sub = if z.status_bad { z.status.clone() } else { "Discord и YouTube без VPN".into() };
+            ("Не установлен".into(), sub, z.status_bad)
+        } else if app.settings.zapret_needs_strategy {
+            let sub = if z.status_bad { z.status.clone() } else { "Готов к подбору".into() };
+            ("Установлен".into(), sub, z.status_bad)
         } else if !app.settings.zapret_enabled {
             ("Выключен".into(), "Discord и YouTube без VPN".into(), false)
         } else if running {
             ("Работает".into(), "Discord · YouTube".into(), false)
-        } else if !installed {
-            ("Не скачан".into(), "нажми «стратегия», чтобы скачать".into(), true)
         } else {
             ("Не запущен".into(), if z.status.is_empty() { "подробности — на странице zapret".into() } else { z.status.clone() }, true)
         };
@@ -625,10 +654,8 @@ pub(super) fn refresh(ui: &AppWindow) {
                 format!("{}/{}", z.test_pos.0, z.test_pos.1).into()
             } else if z.cancel.is_some() {
                 "…".into()
-            } else if installed {
-                sel_title.into()
             } else {
-                "Скачать".into()
+                sel_title.into()
             },
         );
     });
@@ -672,12 +699,17 @@ pub(super) fn apply(ui: &AppWindow) {
         return;
     }
     // Старый процесс — долой (Drop его убивает).
-    let (enabled, testing) = with_app(|app| {
+    let (enabled, busy) = with_app(|app| {
+        #[cfg(windows)]
+        app.zap.background.reset();
         app.zap.winws = None;
-        (app.settings.zapret_enabled, app.zap.cancel.is_some())
+        (
+            app.settings.zapret_enabled && !app.settings.zapret_needs_strategy,
+            app.zap.busy || app.zap.cancel.is_some(),
+        )
     });
-    if testing {
-        return; // во время подбора winws запускает сама проверка
+    if busy {
+        return;
     }
     if !enabled {
         set_status("", false);
@@ -708,8 +740,20 @@ pub(super) fn apply(ui: &AppWindow) {
     match prepare_args(&dir) {
         Err(e) => set_status(e, true),
         Ok((id, args)) => {
+            #[cfg(windows)]
+            let mut scoped = match foxray::zapret_probe::scoped_args(&dir, &args, false) {
+                Ok(scoped) => Some(scoped),
+                Err(error) => {
+                    with_app(|app| app.log.system(LogKind::Warning, "Zapret", format!("Фоновая проверка недоступна — {error}")));
+                    None
+                }
+            };
+            #[cfg(windows)]
+            let launch_args = scoped.as_deref().unwrap_or(&args);
+            #[cfg(not(windows))]
+            let launch_args = &args;
             let w = ui.as_weak();
-            let res = zapret::Winws::start(&dir, &args, move |line| {
+            let on_log = move |line| {
                 let w = w.clone();
                 let _ = slint::invoke_from_event_loop(move || {
                     with_app(|app| push_log(app, format!("zapret: {line}")));
@@ -719,12 +763,25 @@ pub(super) fn apply(ui: &AppWindow) {
                         }
                     }
                 });
-            });
+            };
+            let res = zapret::Winws::start(&dir, launch_args, on_log.clone());
+            #[cfg(windows)]
+            let res = match res {
+                Err(error) if scoped.take().is_some() => {
+                    with_app(|app| app.log.system(LogKind::Warning, "Zapret", format!("Изолированный фильтр не запустился — {error}")));
+                    zapret::Winws::start(&dir, &args, on_log)
+                }
+                result => result,
+            };
             match res {
                 Ok(p) => {
                     with_app(|app| {
                         push_log(app, format!("foxray: zapret запущен, стратегия {}", zapret::title_of(&id)));
                         app.zap.winws = Some(p);
+                        #[cfg(windows)]
+                        if scoped.is_some() {
+                            app.zap.background.started(id, args);
+                        }
                     });
                     set_status("", false);
                 }
@@ -756,6 +813,8 @@ pub(super) fn tick(ui: &AppWindow) {
     let died = with_app(|app| {
         let code = app.zap.winws.as_mut().and_then(|w| w.exited());
         if code.is_some() {
+            #[cfg(windows)]
+            app.zap.background.reset();
             app.zap.winws = None;
         }
         code
@@ -764,6 +823,8 @@ pub(super) fn tick(ui: &AppWindow) {
         set_status(format!("zapret остановился (код {code}). Подробности — в журнале. Выбери стратегию ещё раз, чтобы перезапустить."), true);
         refresh(ui);
     }
+    #[cfg(windows)]
+    background::tick(ui);
 }
 
 /// Список «напрямую» для sing-box: домены из списков zapret и сам Discord (голос идёт по IP).
@@ -829,6 +890,8 @@ pub(super) fn set_server_ips(ui: &AppWindow, mut ips: Vec<IpAddr>) {
 
 pub(super) fn stop_all() {
     with_app(|app| {
+        #[cfg(windows)]
+        app.zap.background.reset();
         if let Some(c) = &app.zap.cancel {
             c.store(true, Ordering::SeqCst);
         }
@@ -842,26 +905,55 @@ fn download(ui: &AppWindow) {
     if with_app(|app| app.zap.busy || app.zap.cancel.is_some()) {
         return;
     }
+    let dir = zdir();
+    let was_installed = zapret::installed(&dir);
     with_app(|app| {
+        #[cfg(windows)]
+        app.zap.background.reset();
+        if !was_installed {
+            app.settings.zapret_enabled = false;
+            app.settings.zapret_needs_strategy = true;
+            app.settings.zapret_results.clear();
+            let _ = app.store.save_settings(&app.settings);
+        }
         app.zap.busy = true;
         app.zap.winws = None; // файлы winws заняты, пока он работает
     });
-    set_status("Узнаю последнюю версию…", false);
+    set_status("", false);
+    ui.set_zapret_install_stage("Проверяю версию…".into());
+    ui.set_zapret_install_percent(-1);
     refresh(ui);
-    let dir = zdir();
     let w = ui.as_weak();
     std::thread::spawn(move || {
-        let local = zapret::installed(&dir).then(|| zapret::version(&dir)).flatten();
+        let local = was_installed.then(|| zapret::version(&dir)).flatten();
         let result = zapret::latest_version().and_then(|v| {
             if local.as_deref() == Some(v.as_str()) {
                 Ok((v, false))
             } else {
-                zapret::download(&dir, &v).map(|_| (v, true))
+                zapret::download(&dir, &v, |progress| {
+                    let w = w.clone();
+                    let _ = slint::invoke_from_event_loop(move || {
+                        let Some(ui) = w.upgrade() else { return };
+                        let (stage, percent) = match progress {
+                            zapret::InstallProgress::Downloading(Some(n)) => (format!("Загрузка · {n}%"), i32::from(n)),
+                            zapret::InstallProgress::Downloading(None) => ("Загрузка…".into(), -1),
+                            zapret::InstallProgress::Installing => ("Установка…".into(), -1),
+                        };
+                        ui.set_zapret_install_stage(stage.into());
+                        ui.set_zapret_install_percent(percent);
+                    });
+                }).map(|_| (v, true))
             }
         });
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = w.upgrade() else { return };
             with_app(|app| app.zap.busy = false);
+            if with_app(|app| app.settings.zapret_enabled) {
+                apply(&ui);
+                if with_app(|app| app.runner.is_some()) {
+                    reconnect(&ui); // списки доменов могли поменяться
+                }
+            }
             match result {
                 Ok((v, fresh)) => {
                     with_app(|app| {
@@ -870,13 +962,11 @@ fn download(ui: &AppWindow) {
                             push_log(app, format!("foxray: zapret {v} скачан"));
                         }
                     });
-                    set_status(if fresh { format!("Скачана версия {v}.") } else { format!("Уже последняя версия ({v}).") }, false);
+                    if !with_app(|app| app.zap.status_bad) {
+                        set_status(if fresh { format!("Установлена версия {v}.") } else { format!("Уже последняя версия ({v}).") }, false);
+                    }
                 }
                 Err(e) => set_status(format!("Не получилось: {e}"), true),
-            }
-            apply(&ui);
-            if with_app(|app| app.runner.is_some() && app.settings.zapret_enabled) {
-                reconnect(&ui); // списки доменов могли поменяться
             }
             refresh(&ui);
         });
@@ -886,7 +976,7 @@ fn download(ui: &AppWindow) {
 // ---------------------------------------------------------------- подбор стратегии
 
 fn start_test(ui: &AppWindow) {
-    if with_app(|app| app.zap.cancel.is_some() || app.zap.busy) {
+    if with_app(|app| app.zap.cancel.is_some() || app.zap.busy || app.zap.asking) {
         return;
     }
     let dir = zdir();
@@ -894,7 +984,12 @@ fn start_test(ui: &AppWindow) {
         return;
     }
     // Чужой zapret исказит результаты.
-    if !zapret::foreign_winws(&[]).is_empty() {
+    let ours = with_app(|app| {
+        #[cfg(windows)]
+        app.zap.background.reset();
+        app.zap.winws.as_ref().map(zapret::Winws::pid).into_iter().collect::<Vec<_>>()
+    });
+    if !zapret::foreign_winws(&ours).is_empty() {
         set_status(
             if cfg!(windows) {
                 "Сначала закрой другой zapret (окно «zapret: …» или службу zapret)."
@@ -909,12 +1004,15 @@ fn start_test(ui: &AppWindow) {
     if !root_ready(ui, start_test) {
         return;
     }
+    let first_selection = with_app(|app| app.settings.zapret_needs_strategy);
     // При включённом VPN сайты zapret должны идти «напрямую» — значит, zapret включаем.
     let mut wait = Duration::from_millis(0);
     if !with_app(|app| app.settings.zapret_enabled) {
         with_app(|app| {
             app.settings.zapret_enabled = true;
-            let _ = app.store.save_settings(&app.settings);
+            if !first_selection {
+                let _ = app.store.save_settings(&app.settings);
+            }
         });
         if with_app(|app| app.runner.is_some()) {
             reconnect(ui);
@@ -935,9 +1033,10 @@ fn start_test(ui: &AppWindow) {
             .and_then(|t| zapret::parse_bat(&t, &dir, extra));
         match parsed {
             Ok(args) => jobs.push((s.id, s.title, args)),
-            Err(e) => {
-                with_app(|app| app.settings.zapret_results.insert(s.id, format!("ошибка: {e}")));
-            }
+            Err(e) => with_app(|app| {
+                push_log(app, format!("zapret: {} — {e}", s.title));
+                app.settings.zapret_results.insert(s.id, format!("ошибка: {e}"));
+            }),
         }
     }
 
@@ -947,6 +1046,7 @@ fn start_test(ui: &AppWindow) {
         app.zap.cancel = Some(cancel.clone());
         app.zap.progress = "Проверяю, что открывается без zapret…".into();
         app.zap.status.clear();
+        app.zap.status_bad = false;
         push_log(app, format!("foxray: подбор стратегии zapret — {} шт.", jobs.len()));
     });
     refresh(ui);
@@ -986,9 +1086,15 @@ fn start_test(ui: &AppWindow) {
             let result = match zapret::Winws::start(&dir, &args, |_| {}) {
                 Ok(mut p) => {
                     std::thread::sleep(Duration::from_millis(1500)); // WinDivert включается не мгновенно
-                    let s = zapret::check_all();
-                    p.stop();
-                    Ok(s)
+                    if let Some(code) = p.exited() {
+                        Err(format!("Zapret завершился перед проверкой сайтов (код {code})"))
+                    } else {
+                        let score = zapret::check_all();
+                        match p.exited() {
+                            Some(code) => Err(format!("Zapret завершился во время проверки сайтов (код {code})")),
+                            None => Ok(score),
+                        }
+                    }
                 }
                 Err(e) => Err(e),
             };
@@ -998,10 +1104,13 @@ fn start_test(ui: &AppWindow) {
             };
             {
                 let (id, text) = (id.clone(), text.clone());
+                let launch_failed = result.is_err();
                 let fails = result.as_ref().map(|s| s.failed.join("; ")).unwrap_or_default();
                 post(Box::new(move |_| {
                     with_app(|app| {
-                        if !fails.is_empty() {
+                        if launch_failed {
+                            push_log(app, format!("zapret: {} — {text}", zapret::title_of(&id)));
+                        } else if !fails.is_empty() {
                             push_log(app, format!("foxray: zapret {} — {text}; не открылось: {fails}", zapret::title_of(&id)));
                         }
                         app.settings.zapret_results.insert(id, text);
@@ -1018,7 +1127,13 @@ fn start_test(ui: &AppWindow) {
             // Лучшие: больше открылось, при равенстве — быстрее.
             scores.sort_by(|a, b| b.2.ok.cmp(&a.2.ok).then(a.2.avg_ms.cmp(&b.2.avg_ms)));
             let best: Vec<&(String, String, zapret::Score)> = scores.iter().filter(|s| s.2.ok > 0).take(3).collect();
-            let summary = if best.is_empty() {
+            let retry = first_selection && (cancelled || best.is_empty());
+            let launch_failed = scores.is_empty();
+            let summary = if first_selection && cancelled {
+                "Подбор стратегии остановлен.".into()
+            } else if launch_failed && !cancelled {
+                "Zapret не запустился ни с одной стратегией. Подробности в «Настройки → Журнал».".into()
+            } else if best.is_empty() {
                 format!("Ни одна стратегия не открыла сайты (без zapret: {base_text}). Попробуй обновить сборку zapret.")
             } else {
                 let names: Vec<&str> = best.iter().map(|s| s.1.as_str()).collect();
@@ -1030,17 +1145,36 @@ fn start_test(ui: &AppWindow) {
                 )
             };
             with_app(|app| {
-                if let Some(b) = best.first() {
+                if retry {
+                    app.settings.zapret_enabled = false;
+                } else if let Some(b) = best.first() {
                     app.settings.zapret_strategy = b.0.clone();
+                    app.settings.zapret_needs_strategy = false;
                 }
                 let _ = app.store.save_settings(&app.settings);
                 app.zap.cancel = None;
                 app.zap.testing_id = None;
                 app.zap.test_pos = (0, 0);
                 app.zap.test_title.clear();
-                app.zap.progress = summary;
+                app.zap.progress = summary.clone();
             });
-            apply(ui);
+            if retry {
+                set_status(
+                    if cancelled {
+                        summary
+                    } else if launch_failed {
+                        "Zapret не запустился".into()
+                    } else {
+                        "Рабочая стратегия не найдена".into()
+                    },
+                    !cancelled,
+                );
+                if with_app(|app| app.runner.is_some()) {
+                    reconnect(ui);
+                }
+            } else {
+                apply(ui);
+            }
         }));
     });
 }

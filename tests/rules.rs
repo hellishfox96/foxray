@@ -117,3 +117,32 @@ fn port_entry() {
     assert_eq!(parse_entry("port:19960").unwrap(), Entry::Port(19960));
     assert!(parse_entry("port:abc").is_err());
 }
+#[test]
+fn new_list_reaches_disk_only_after_a_successful_save() {
+    let name = format!("foxray-rules-draft-{}-{:?}.json", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+    let path = std::env::temp_dir().join(name);
+    let file = path.to_str().unwrap();
+    let mut rules = foxray::Rules::default();
+    let count = rules.lists.len();
+    let mut draft = foxray::rules::RuleList {
+        name: "Стриминг".into(), builtin: false, enabled: false,
+        action: foxray::rules::Action::Proxy, entries: vec![],
+    };
+    assert!(!rules.save_new_list(file, &draft).unwrap());
+    assert!(!path.exists());
+    assert_eq!(rules.lists.len(), count);
+    draft.entries.push("video.example".into());
+    assert!(rules.save_new_list(file, &draft).unwrap());
+    let saved = foxray::Rules::load(file).unwrap();
+    assert_eq!(saved.lists.len(), count + 1);
+    let list = saved.lists.last().unwrap();
+    assert_eq!(list.name, draft.name);
+    assert_eq!(list.action, draft.action);
+    assert_eq!(list.entries, draft.entries);
+    assert!(!list.enabled);
+    let impossible = path.join("nested.json");
+    assert!(rules.save_new_list(impossible.to_str().unwrap(), &draft).is_err());
+    assert_eq!(rules.lists.len(), count + 1);
+    std::fs::remove_file(path).unwrap();
+}
