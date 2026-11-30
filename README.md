@@ -72,13 +72,11 @@ VPN-клиент для Windows и Linux поверх [sing-box](https://github.
 Windows:
 
     cargo build --release
-    build-portable.cmd          # dist\Foxray\ и zip с sing-box
 
 Linux (Ubuntu/Debian):
 
     sudo apt install build-essential libgtk-3-dev libxdo-dev libayatana-appindicator3-dev libfontconfig1-dev
     cargo build --release
-    ./build-portable.sh         # dist/foxray/ и tar.gz с sing-box
 
 Рядом с программой должен лежать `sing-box` (`sing-box.exe`) из
 [выпусков sing-box](https://github.com/SagerNet/sing-box/releases) — проверено с 1.12.12.
@@ -86,7 +84,9 @@ Linux (Ubuntu/Debian):
 Кроме окна (`foxray-gui`) есть консольная утилита `foxray`: `foxray gen "vless://…" -o config.json`
 собирает конфиг sing-box из ссылки (`foxray --help` — остальное).
 
-Локальная сборка показывает базовую версию из `Cargo.toml` и четвёртый номер из `BUILD_REVISION`. Актуальная локальная сборка, история решений и результаты проверок описаны в [статусе проекта](PROJECT_STATUS.md).
+Локальная сборка показывает базовую версию из `Cargo.toml` и четвёртый номер из `BUILD_REVISION`.
+
+Портативные архивы Windows и Linux собирает GitHub Actions по тегу `vX.Y.Z`. В `dist-files/` лежат инструкции и установщик пункта меню, которые входят в архивы. В `tools/` лежат скрипты ручных проверок.
 
 ## Лицензии
 sing-box — GPL-3.0 (© SagerNet), zapret — © bol-van, сборка стратегий — © Flowseal.

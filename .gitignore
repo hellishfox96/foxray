@@ -3,6 +3,10 @@
 /target-zig/
 /dist/
 
+# Локальные заметки проекта
+/AGENTS.md
+/PROJECT_STATUS.md
+
 # Личные данные — НЕ выкладывать: ключи VPN-серверов, подписки, настройки, правила
 profiles.json
 settings.json
@@ -11,7 +15,8 @@ config.json
 links.txt
 sing-box.pid
 
-# Скачиваемое программой
+# Создаётся или скачивается приложением
+/icons/
 /rulesets/
 /zapret/
 /zapret.new/
