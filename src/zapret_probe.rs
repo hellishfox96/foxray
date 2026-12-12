@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs};
 use std::os::windows::io::AsRawSocket;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -21,10 +21,26 @@ use windows_sys::Win32::Networking::WinSock::{
 const PORTS: std::ops::RangeInclusive<u16> = 46_000..=46_095;
 const TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Let winws generate its native filter before adding an AND condition.
+/// Restrict the engine's native filter to the working or probe traffic.
 pub fn scoped_args(dir: &Path, args: &[String], probes: bool) -> Result<Vec<String>, String> {
     if !probes {
         check_port_range()?;
+    }
+    let lo = PORTS.start();
+    let hi = PORTS.end();
+    let scope = if probes {
+        format!("ip and tcp and ((outbound and tcp.SrcPort >= {lo} and tcp.SrcPort <= {hi}) or (inbound and tcp.DstPort >= {lo} and tcp.DstPort <= {hi}))")
+    } else {
+        // WinDivert permits negation on individual tests.
+        format!("!ip or !tcp or (outbound and (tcp.SrcPort < {lo} or tcp.SrcPort > {hi})) or (inbound and (tcp.DstPort < {lo} or tcp.DstPort > {hi}))")
+    };
+    let modern = zapret::is_zapret2(dir);
+    if modern && args.iter().any(|arg| arg.starts_with("--wf-raw=") || arg.starts_with("--wf-raw-filter=")) {
+        return Err("в стратегии уже задан полный или дополнительный фильтр WinDivert".into());
+    }
+    let mut scoped = args.to_vec();
+    if modern {
+        scoped.insert(0, format!("--wf-raw-filter={scope}"));
     }
     let bin = dir.join("bin");
     let filter_file = tempfile::Builder::new()
@@ -32,17 +48,10 @@ pub fn scoped_args(dir: &Path, args: &[String], probes: bool) -> Result<Vec<Stri
         .tempfile_in(&bin)
         .map_err(|e| e.to_string())?;
     let name = filter_file.path().file_name().unwrap().to_string_lossy();
-    let mut command = Command::new(bin.join("winws.exe"));
-    command
-        .current_dir(&bin)
-        .stdin(Stdio::null())
-        .arg(format!("--wf-save={name}"));
-    command.args(
-        args.iter()
-            .map(|arg| zapret::winws_arg(arg, dir).into_owned()),
-    );
-    sys::hide_window(&mut command);
-    let output = command.output().map_err(|e| e.to_string())?;
+    let mut command = zapret::windows_command(dir);
+    command.arg(format!("--wf-save={name}"));
+    zapret::windows_args(&mut command, dir, &scoped);
+    let output = zapret::windows_check(&mut command).map_err(|e| e.to_string())?;
     if !output.status.success() {
         return Err(format!(
             "winws завершил проверку фильтра: {}",
@@ -57,20 +66,10 @@ pub fn scoped_args(dir: &Path, args: &[String], probes: bool) -> Result<Vec<Stri
     if filter.is_empty() {
         return Err("winws не вернул фильтр".into());
     }
-    let lo = PORTS.start();
-    let hi = PORTS.end();
-    let scope = if probes {
-        format!("ip and tcp and ((outbound and tcp.SrcPort >= {lo} and tcp.SrcPort <= {hi}) or (inbound and tcp.DstPort >= {lo} and tcp.DstPort <= {hi}))")
-    } else {
-        // WinDivert permits negation on individual tests.
-        format!("!ip or !tcp or (outbound and (tcp.SrcPort < {lo} or tcp.SrcPort > {hi})) or (inbound and (tcp.DstPort < {lo} or tcp.DstPort > {hi}))")
-    };
-    let mut scoped: Vec<_> = args
-        .iter()
-        .filter(|arg| !arg.starts_with("--wf-"))
-        .cloned()
-        .collect();
-    scoped.insert(0, format!("--wf-raw=({filter}) and ({scope})"));
+    if !modern {
+        scoped.retain(|arg| !arg.starts_with("--wf-"));
+        scoped.insert(0, format!("--wf-raw=({filter}) and ({scope})"));
+    }
     Ok(scoped)
 }
 

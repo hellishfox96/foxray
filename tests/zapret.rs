@@ -16,8 +16,12 @@ fn real_strategies_parse() {
         assert!(args[0].starts_with("--wf-"), "{}: {:?}", s.id, &args[..2]);
         // все упомянутые файлы существуют (кроме *-user, их создаёт ensure_user_lists, и нашего исключения)
         for a in &args {
-            if let Some((_, path)) = a.split_once('=') {
-                if (path.ends_with(".txt") || path.ends_with(".bin")) && !path.contains("-user") && !path.contains("foxray") {
+            if let Some((option, path)) = a.split_once('=') {
+                if option == "--lua-init" {
+                    if let Some(path) = path.strip_prefix('@') {
+                        assert!(std::path::Path::new(path).is_file(), "{}: нет файла {path}", s.id);
+                    }
+                } else if (path.ends_with(".txt") || path.ends_with(".bin")) && !path.contains("-user") && !path.contains("foxray") {
                     assert!(std::path::Path::new(path).exists(), "{}: нет файла {path}", s.id);
                 }
             }
@@ -51,9 +55,9 @@ fn strategies_pass_nfqws_dry_run() {
     for s in zapret::strategies(&dir) {
         let text = std::fs::read_to_string(&s.file).unwrap();
         let win = zapret::parse_bat(&text, &dir, extra).unwrap();
-        let (args, tcp, _udp) = foxray::nfq::plan(&win).unwrap();
-        assert!(!tcp.is_empty(), "{}", s.id);
+        let (args, _) = foxray::nfq::plan(&win).unwrap();
         let out = std::process::Command::new(&nfqws)
+            .current_dir(dir.join("bin"))
             .arg(format!("--qnum={}", foxray::nfq::QNUM))
             .arg("--uid=0:0")
             .args(&args)

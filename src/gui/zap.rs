@@ -511,7 +511,7 @@ pub(super) fn refresh(ui: &AppWindow) {
                 (false, _, _) => "не установлена — Foxray скачает её с GitHub".to_string(),
                 (true, Some(v), Some(l)) if l != v => format!("версия {v}, есть новая {l}"),
                 (true, Some(v), _) => match zapret::engine_version(&dir) {
-                    Some(e) => format!("версия {v} · nfqws {e}"),
+                    Some(e) => format!("версия {v} · {} {e}", zapret::linux_engine_name(&dir)),
                     None => format!("версия {v}"),
                 },
                 (true, None, _) => "установлена".to_string(),
@@ -727,7 +727,7 @@ pub(super) fn apply(ui: &AppWindow) {
             if cfg!(windows) {
                 "Уже запущен другой zapret (окно «zapret: …» или служба zapret). Закрой его — два сразу мешают друг другу."
             } else {
-                "Уже запущен другой nfqws (установленный zapret?). Останови его — два сразу мешают друг другу."
+                "Уже запущен другой Zapret. Останови его — два экземпляра мешают друг другу."
             },
             true,
         );
@@ -994,7 +994,7 @@ fn start_test(ui: &AppWindow) {
             if cfg!(windows) {
                 "Сначала закрой другой zapret (окно «zapret: …» или службу zapret)."
             } else {
-                "Сначала останови другой nfqws (установленный zapret)."
+                "Сначала останови другой экземпляр Zapret."
             },
             true,
         );

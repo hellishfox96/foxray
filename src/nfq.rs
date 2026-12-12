@@ -1,8 +1,8 @@
-//! Zapret в Linux: вместо winws.exe (WinDivert) — nfqws из проекта bol-van/zapret.
+//! Zapret в Linux: nfqws и nfqws2 вместо WinDivert.
 //!
 //! Как это устроено:
 //!   * Стратегии те же — батники сборки Flowseal. Из аргументов winws убираем
-//!     Windows-параметры --wf-tcp/--wf-udp (что перехватывать) — их заменяют правила nftables.
+//!     Windows-параметры перехвата заменяем правилами nftables.
 //!   * Правила nftables и сам nfqws требуют root. Поэтому Foxray один раз за запуск
 //!     поднимает помощника через pkexec (система спросит пароль): `foxray-gui --zapret-helper`.
 //!     Помощник живёт, пока жив Foxray (общается через stdin/stdout), ставит правила,
@@ -23,10 +23,17 @@ const TABLE: &str = "foxray_zapret";
 /// Имя TUN Foxray (config.rs: tun_name).
 const TUN: &str = "foxray";
 
-/// Аргументы winws → (аргументы nfqws, TCP-порты, UDP-порты).
-pub fn plan(win_args: &[String]) -> Result<(Vec<String>, String, String), String> {
-    let mut tcp = String::new();
-    let mut udp = String::new();
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
+pub struct Ports {
+    tcp_out: String,
+    tcp_in: String,
+    udp_out: String,
+    udp_in: String,
+}
+
+/// Параметры движка Linux и порты для NFQUEUE.
+pub fn plan(win_args: &[String]) -> Result<(Vec<String>, Ports), String> {
+    let mut ports = Ports::default();
     let mut out = Vec::with_capacity(win_args.len() + 4);
     // Сгенерированные nfqws пакеты (фейки, части) уходят с того же интерфейса, что и исходный.
     // Без этого при включённом VPN их подхватывает маршрутизация TUN (sing-box, auto_route) —
@@ -34,40 +41,93 @@ pub fn plan(win_args: &[String]) -> Result<(Vec<String>, String, String), String
     out.push("--bind-fix4".to_string());
     out.push("--bind-fix6".to_string());
     for a in win_args {
-        if let Some(p) = a.strip_prefix("--wf-tcp=") {
-            tcp = p.to_string();
-        } else if let Some(p) = a.strip_prefix("--wf-udp=") {
-            udp = p.to_string();
-        } else if a.starts_with("--wf-") {
-            // остальные --wf-* — тоже про WinDivert, в Linux не нужны
+        match a.split_once('=') {
+            Some(("--wf-tcp" | "--wf-tcp-out", value)) => ports.tcp_out = value.to_string(),
+            Some(("--wf-tcp-in", value)) => ports.tcp_in = value.to_string(),
+            Some(("--wf-udp" | "--wf-udp-out", value)) => ports.udp_out = value.to_string(),
+            Some(("--wf-udp-in", value)) => ports.udp_in = value.to_string(),
+            _ if a.starts_with("--wf-") => (),
+            _ => out.push(a.clone()),
+        }
+    }
+    ports.validate()?;
+    Ok((out, ports))
+}
+
+impl Ports {
+    fn validate(&self) -> Result<(), String> {
+        let lists = [&self.tcp_out, &self.tcp_in, &self.udp_out, &self.udp_in];
+        if lists.iter().all(|ports| ports.is_empty()) {
+            return Err("в стратегии нет портов перехвата".into());
+        }
+        for ports in lists {
+            if !ports.is_empty() {
+                port_ranges(ports)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+fn port_ranges(ports: &str) -> Result<Vec<(u16, u16)>, String> {
+    if ports.is_empty() {
+        return Ok(Vec::new());
+    }
+    ports.split(',').map(|part| {
+        let (first, last) = part.split_once('-').unwrap_or((part, part));
+        match (first.parse::<u16>(), last.parse::<u16>()) {
+            (Ok(first), Ok(last)) if first <= last => Ok((first, last)),
+            _ => Err(format!("неверный порт или диапазон: {part}")),
+        }
+    }).collect()
+}
+
+fn nft_ports(ports: &str, extra: &str) -> Result<String, String> {
+    let mut ranges = port_ranges(ports)?;
+    ranges.extend(port_ranges(extra)?);
+    ranges.sort_unstable();
+    let mut merged: Vec<(u16, u16)> = Vec::new();
+    for (first, last) in ranges {
+        if let Some((_, end)) = merged.last_mut().filter(|(_, end)| first <= end.saturating_add(1)) {
+            *end = last.max(*end);
         } else {
-            out.push(a.clone());
+            merged.push((first, last));
         }
     }
-    for p in [&tcp, &udp] {
-        if !p.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-') {
-            return Err(format!("странный список портов: {p}"));
-        }
-    }
-    if tcp.is_empty() && udp.is_empty() {
-        return Err("в стратегии нет --wf-tcp/--wf-udp".into());
-    }
-    Ok((out, tcp, udp))
+    Ok(merged.into_iter().map(|(first, last)| {
+        if first == last { first.to_string() } else { format!("{first}-{last}") }
+    }).collect::<Vec<_>>().join(", "))
 }
 
 /// Правила nftables: первые пакеты соединений на нужные порты — в очередь nfqws.
-pub fn nft_script(tcp: &str, udp: &str) -> String {
-    let set = |p: &str| p.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>().join(", ");
+fn nft_script(ports: &Ports, modern: bool) -> Result<String, String> {
+    let tcp_out = nft_ports(&ports.tcp_out, "")?;
+    // SYN-ACK и первые ответы нужны для conntrack и входящих Lua-действий.
+    let tcp_in = nft_ports(&ports.tcp_out, &ports.tcp_in)?;
+    let udp_out = nft_ports(&ports.udp_out, "")?;
+    let udp_in = if modern {
+        nft_ports(&ports.udp_out, &ports.udp_in)?
+    } else {
+        String::new()
+    };
+    let outgoing = if modern { 12 } else { 9 };
+    let incoming = if modern { 12 } else { 3 };
     let mut post = String::new();
     let mut pre = String::new();
-    if !tcp.is_empty() {
-        post += &format!("    tcp dport {{ {} }} ct original packets 1-9 queue num {QNUM} bypass\n", set(tcp));
-        pre += &format!("    tcp sport {{ {} }} ct reply packets 1-3 queue num {QNUM} bypass\n", set(tcp));
+    for (protocol, out, incoming_ports) in [("tcp", tcp_out, tcp_in), ("udp", udp_out, udp_in)] {
+        if !out.is_empty() {
+            post += &format!("    {protocol} dport {{ {out} }} ct original packets 1-{outgoing} queue num {QNUM} bypass\n");
+        }
+        if !incoming_ports.is_empty() {
+            pre += &format!("    {protocol} sport {{ {incoming_ports} }} ct reply packets 1-{incoming} queue num {QNUM} bypass\n");
+        }
     }
-    if !udp.is_empty() {
-        post += &format!("    udp dport {{ {} }} ct original packets 1-9 queue num {QNUM} bypass\n", set(udp));
-    }
-    format!(
+    let notrack = if modern {
+        "  chain predefrag {\n    type filter hook output priority -401; policy accept;\n    meta mark and 0x40000000 == 0x40000000 notrack\n  }\n"
+    } else {
+        ""
+    };
+    Ok(format!(
         "table inet {TABLE}\n\
          delete table inet {TABLE}\n\
          table inet {TABLE} {{\n\
@@ -84,8 +144,8 @@ pub fn nft_script(tcp: &str, udp: &str) -> String {
          \x20   iifname \"{TUN}\" return\n\
          {pre}\
          \x20 }}\n\
-         }}\n"
-    )
+         {notrack}}}\n"
+    ))
 }
 
 // ================================================================ помощник (root)
@@ -109,11 +169,15 @@ fn stage_files(args: &[String], dir: &Path) -> Vec<String> {
     args.iter()
         .map(|a| {
             let Some((k, v)) = a.split_once('=') else { return a.clone() };
+            let (marker, v) = match (k, v.strip_prefix('@')) {
+                ("--lua-init", Some(path)) => ("@", path),
+                _ => ("", v),
+            };
             if !v.starts_with('/') || !Path::new(v).is_file() {
                 return a.clone();
             }
             if let Some((_, d)) = copied.iter().find(|(src, _)| src == v) {
-                return format!("{k}={d}");
+                return format!("{k}={marker}{d}");
             }
             let name = Path::new(v).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let dst = dir.join(format!("{}-{name}", copied.len()));
@@ -127,9 +191,25 @@ fn stage_files(args: &[String], dir: &Path) -> Vec<String> {
             }
             let d = dst.to_string_lossy().to_string();
             copied.push((v.to_string(), d.clone()));
-            format!("{k}={d}")
+            format!("{k}={marker}{d}")
         })
         .collect()
+}
+
+fn stage_blobs(engine: &Path, stage: &Path) -> Result<(), String> {
+    let bin = engine.parent().ok_or("нет папки zapret")?.join("bin");
+    for entry in std::fs::read_dir(bin).map_err(|e| e.to_string())? {
+        let entry = entry.map_err(|e| e.to_string())?;
+        if entry.path().extension().is_some_and(|ext| ext.eq_ignore_ascii_case("bin"))
+            && entry.file_type().map_err(|e| e.to_string())?.is_file()
+        {
+            let dst = stage.join(entry.file_name());
+            std::fs::copy(entry.path(), &dst).map_err(|e| format!("не скопирован {}: {e}", dst.display()))?;
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o644)).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn send(out: &Arc<Mutex<std::io::Stdout>>, v: serde_json::Value) {
@@ -185,30 +265,32 @@ pub fn helper_main() -> i32 {
             Some("start") => {
                 stop_child(&child);
                 let res = (|| -> Result<u32, String> {
-                    let nfqws = cmd["nfqws"].as_str().ok_or("нет пути к nfqws")?;
-                    if Path::new(nfqws).file_name().and_then(|n| n.to_str()) != Some("nfqws") {
-                        return Err("неверный путь к nfqws".into());
-                    }
+                    let nfqws = Path::new(cmd["nfqws"].as_str().ok_or("нет пути к nfqws")?);
+                    let modern = match nfqws.file_name().and_then(|name| name.to_str()) {
+                        Some("nfqws") => false,
+                        Some("nfqws2") => true,
+                        _ => return Err("неверный путь к nfqws".into()),
+                    };
                     let args: Vec<String> = cmd["args"]
                         .as_array()
                         .ok_or("нет аргументов")?
                         .iter()
                         .filter_map(|a| a.as_str().map(String::from))
                         .collect();
-                    let tcp = cmd["tcp"].as_str().unwrap_or("");
-                    let udp = cmd["udp"].as_str().unwrap_or("");
-                    if !(tcp.chars().chain(udp.chars())).all(|c| c.is_ascii_digit() || c == ',' || c == '-') {
-                        return Err("неверные порты".into());
+                    let ports: Ports = serde_json::from_value(cmd["ports"].clone()).map_err(|e| e.to_string())?;
+                    ports.validate()?;
+                    let stage = Path::new(STAGE_DIR);
+                    let args = stage_files(&args, stage);
+                    if modern {
+                        validate_nfqws2_args(&args)?;
+                        stage_blobs(nfqws, stage)?;
                     }
-                    nft(&nft_script(tcp, udp))?;
-                    // Списки и .bin — в /run: после старта nfqws сбрасывает права и проверяет,
-                    // что может перечитать файлы, а домашняя папка (0700/0750) ему уже закрыта
-                    // («file_open_test: Permission denied» — и nfqws сразу выходит).
-                    let args = stage_files(&args, Path::new(STAGE_DIR));
+                    nft(&nft_script(&ports, modern)?)?;
                     let mut c = Command::new(nfqws)
+                        .current_dir(stage)
                         .arg(format!("--qnum={QNUM}"))
-                        // Остаёмся root: файлы стратегий лежат в домашней папке, «nobody» их не прочитает.
-                        .arg("--uid=0:0")
+                        // nfqws2 сбрасывает UID до выполнения Lua и сохраняет сетевые capabilities.
+                        .arg(if modern { "--user=nobody" } else { "--uid=0:0" })
                         .args(&args)
                         .stdin(Stdio::null())
                         .stdout(Stdio::piped())
@@ -238,6 +320,7 @@ pub fn helper_main() -> i32 {
                             Some(c) if c.id() == pid => {
                                 if let Ok(Some(st)) = c.try_wait() {
                                     *g = None;
+                                    nft_clear();
                                     send(&out2, serde_json::json!({"t": "exited", "pid": pid, "code": st.code().unwrap_or(-1)}));
                                     return;
                                 }
@@ -267,6 +350,32 @@ pub fn helper_main() -> i32 {
     stop_child(&child);
     nft_clear();
     0
+}
+
+fn validate_nfqws2_args(args: &[String]) -> Result<(), String> {
+    for arg in args {
+        let option = arg.split('=').next().unwrap_or("");
+        if !matches!(
+            option,
+            "--bind-fix4" | "--bind-fix6" | "--blob" | "--lua-init" | "--lua-desync"
+                | "--name" | "--new" | "--template" | "--import" | "--filter-l3" | "--filter-l7"
+                | "--filter-tcp" | "--filter-udp" | "--hostlist" | "--hostlist-domains"
+                | "--hostlist-exclude" | "--hostlist-exclude-domains" | "--ipset"
+                | "--ipset-exclude" | "--ipcache-hostname" | "--ipcache-lifetime"
+                | "--payload" | "--in-range" | "--out-range"
+        ) {
+            return Err(format!("неподдерживаемый параметр стратегии nfqws2: {option}"));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn dry_run(engine: &Path, args: &[String]) -> Result<std::process::Output, String> {
+    let (args, _) = plan(args)?;
+    validate_nfqws2_args(&args)?;
+    let bin = engine.parent().ok_or("нет папки zapret")?.join("bin");
+    Command::new(engine).current_dir(bin).arg("--dry-run").arg(format!("--qnum={QNUM}"))
+        .args(args).stdin(Stdio::null()).output().map_err(|e| e.to_string())
 }
 
 // ================================================================ сторона Foxray
@@ -420,8 +529,7 @@ fn request(cmd: serde_json::Value) -> Result<u32, String> {
 pub fn start(
     nfqws: &Path,
     args: Vec<String>,
-    tcp: String,
-    udp: String,
+    ports: Ports,
     on_log: Arc<dyn Fn(String) + Send + Sync>,
 ) -> Result<u32, String> {
     shared(|s| {
@@ -433,8 +541,7 @@ pub fn start(
         "op": "start",
         "nfqws": nfqws.to_string_lossy(),
         "args": args,
-        "tcp": tcp,
-        "udp": udp,
+        "ports": ports,
     }))?;
     shared(|s| s.pid = pid);
     Ok(pid)
@@ -465,7 +572,8 @@ pub fn foreign_nfqws() -> Vec<u32> {
             rd.flatten()
                 .filter_map(|e| e.file_name().to_str()?.parse::<u32>().ok())
                 .filter(|pid| *pid != ours)
-                .filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm")).map(|c| c.trim() == "nfqws").unwrap_or(false))
+                .filter(|pid| std::fs::read_to_string(format!("/proc/{pid}/comm"))
+                    .is_ok_and(|comm| matches!(comm.trim(), "nfqws" | "nfqws2")))
                 .collect()
         })
         .unwrap_or_default()
@@ -484,42 +592,44 @@ fn arch_dir() -> Option<&'static str> {
     }
 }
 
-/// Скачать nfqws последней версии в dir/nfqws. Возвращает версию («v72.13»).
-pub fn download_nfqws(dir: &Path) -> Result<String, String> {
+/// Скачать Linux-движок, совместимый с форматом стратегий Flowseal.
+pub(crate) fn download_nfqws(dir: &Path, modern: bool) -> Result<String, String> {
     let arch = arch_dir().ok_or_else(|| format!("нет nfqws для процессора {}", std::env::consts::ARCH))?;
     let agent = ureq::AgentBuilder::new()
         .timeout_connect(Duration::from_secs(10))
         .timeout(Duration::from_secs(120))
         .user_agent("Foxray")
         .build();
-    // Последняя версия — по переадресации со страницы latest.
-    let resp = agent
-        .get("https://github.com/bol-van/zapret/releases/latest")
-        .call()
-        .map_err(|e| format!("не узнал версию nfqws: {e}"))?;
-    let tag = resp.get_url().rsplit('/').next().unwrap_or("").to_string();
-    if !tag.starts_with('v') || !tag[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
-        return Err(format!("не узнал версию nfqws ({})", resp.get_url()));
-    }
-    drop(resp);
-    let url = format!("https://github.com/bol-van/zapret/releases/download/{tag}/zapret-{tag}.tar.gz");
+    let (project, name, tag) = if modern {
+        // Та же версия ядра и Lua API, что в Windows-сборке Flowseal 2.0.0.
+        ("zapret2", "nfqws2", "v1.0.7".to_string())
+    } else {
+        let resp = agent.get("https://github.com/bol-van/zapret/releases/latest").call()
+            .map_err(|e| format!("не узнал версию nfqws: {e}"))?;
+        let tag = resp.get_url().rsplit('/').next().unwrap_or("");
+        if !tag.starts_with('v') || !tag[1..].chars().all(|c| c.is_ascii_digit() || c == '.') {
+            return Err(format!("не узнал версию nfqws ({})", resp.get_url()));
+        }
+        ("zapret", "nfqws", tag.to_string())
+    };
+    let url = format!("https://github.com/bol-van/{project}/releases/download/{tag}/{project}-{tag}.tar.gz");
     let resp = agent.get(&url).call().map_err(|e| format!("nfqws не скачался: {e}"))?;
     let gz = flate2::read::GzDecoder::new(resp.into_reader().take(64 * 1024 * 1024));
     let mut ar = tar::Archive::new(gz);
-    let want = format!("binaries/{arch}/nfqws");
+    let want = format!("binaries/{arch}/{name}");
     for entry in ar.entries().map_err(|e| e.to_string())? {
         let mut e = entry.map_err(|e| e.to_string())?;
-        let path = e.path().map_err(|e| e.to_string())?.to_string_lossy().to_string();
-        if path.ends_with(&want) {
+        let path = e.path().map_err(|e| e.to_string())?;
+        if path.ends_with(&want) && e.header().entry_type().is_file() {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-            let tmp = dir.join("nfqws.new");
+            let tmp = dir.join(format!("{name}.new"));
             let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
             std::io::copy(&mut e, &mut f).map_err(|e| e.to_string())?;
             drop(f);
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
-            std::fs::rename(&tmp, dir.join("nfqws")).map_err(|e| e.to_string())?;
-            let _ = std::fs::write(dir.join("nfqws.version"), &tag);
+            std::fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())?;
+            std::fs::write(dir.join("nfqws.version"), &tag).map_err(|e| e.to_string())?;
             return Ok(tag);
         }
     }
@@ -557,13 +667,28 @@ mod tests {
             .iter()
             .map(|s| s.to_string())
             .collect();
-        let (args, tcp, udp) = plan(&a).unwrap();
+        let (args, ports) = plan(&a).unwrap();
         assert_eq!(args, vec!["--bind-fix4", "--bind-fix6", "--filter-udp=443", "--new"]);
-        assert_eq!(tcp, "80,443,12");
-        assert_eq!(udp, "443,50000-50100");
-        let s = nft_script(&tcp, &udp);
-        assert!(s.contains("tcp dport { 80, 443, 12 } ct original packets 1-9 queue num 4242 bypass"));
+        assert_eq!(ports.tcp_out, "80,443,12");
+        assert_eq!(ports.udp_out, "443,50000-50100");
+        let s = nft_script(&ports, false).unwrap();
+        assert!(s.contains("tcp dport { 12, 80, 443 } ct original packets 1-9 queue num 4242 bypass"));
         assert!(s.contains("udp dport { 443, 50000-50100 }"));
         assert!(s.contains("oifname \"foxray\" return"));
+        assert!(!s.contains("udp sport"));
+    }
+
+    #[test]
+    fn zapret2_queues_replies_and_merges_overlapping_ports() {
+        let args = ["--wf-tcp-out=80,443,1024-65535", "--wf-tcp-in=8080", "--wf-udp-out=443,50000-50100", "--wf-udp-in=3478", "--wf-tcp-empty=1", "--lua-init=@/tmp/strategy.lua"]
+            .map(String::from);
+        let (args, ports) = plan(&args).unwrap();
+        assert_eq!(args, ["--bind-fix4", "--bind-fix6", "--lua-init=@/tmp/strategy.lua"]);
+        let script = nft_script(&ports, true).unwrap();
+        assert!(script.contains("tcp dport { 80, 443, 1024-65535 } ct original packets 1-12"));
+        assert!(script.contains("tcp sport { 80, 443, 1024-65535 } ct reply packets 1-12"));
+        assert!(script.contains("udp sport { 443, 3478, 50000-50100 } ct reply packets 1-12"));
+        assert!(script.contains("meta mark and 0x40000000 == 0x40000000 notrack"));
+        assert!(validate_nfqws2_args(&["--user=root".to_string()]).is_err());
     }
 }

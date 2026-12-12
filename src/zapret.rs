@@ -1,12 +1,11 @@
 //! Zapret (сборка Flowseal/zapret-discord-youtube) — Discord (и голос) и YouTube без VPN.
 //!
 //! Foxray не переписывает zapret, а использует его готовую папку как есть:
-//!   zapret/bin/winws.exe, WinDivert, *.bin   — сама программа обхода DPI
+//!   zapret/bin/winws[2].exe, WinDivert, *.bin — движок Windows
 //!   zapret/lists/*.txt                       — списки доменов
-//!   zapret/general*.bat                      — стратегии (наборы параметров winws)
-//! Из .bat берём строку запуска winws.exe, подставляем пути и запускаем winws сами —
-//! скрыто, вместе с Foxray и с исключением адреса VPN-сервера.
-//! Работает только в Windows (winws/WinDivert), Foxray должен быть запущен от администратора.
+//!   zapret/general*.bat, lua/*.lua           — стратегии и модули zapret2
+//! Foxray разбирает параметры сам, добавляет исключения и запускает движок
+//! через WinDivert на Windows или через NFQUEUE на Linux.
 
 use std::io::Read;
 #[cfg(not(target_os = "linux"))]
@@ -40,8 +39,25 @@ pub fn dir(app_dir: &Path) -> PathBuf {
 
 /// Папка похожа на zapret: есть программа обхода и хотя бы одна стратегия.
 pub fn installed(dir: &Path) -> bool {
-    let engine = if cfg!(windows) { dir.join("bin").join("winws.exe") } else { dir.join("nfqws") };
-    engine.exists() && !strategies(dir).is_empty()
+    let engine = if cfg!(windows) { windows_engine(dir) } else { linux_engine(dir) };
+    engine.is_file() && (!is_zapret2(dir) || dir.join("lua/zapret-lib.lua").is_file())
+        && !strategies(dir).is_empty()
+}
+
+pub(crate) fn is_zapret2(dir: &Path) -> bool {
+    dir.join("bin/winws2.exe").is_file()
+}
+
+fn windows_engine(dir: &Path) -> PathBuf {
+    dir.join("bin").join(if is_zapret2(dir) { "winws2.exe" } else { "winws.exe" })
+}
+
+fn linux_engine(dir: &Path) -> PathBuf {
+    dir.join(linux_engine_name(dir))
+}
+
+pub fn linux_engine_name(dir: &Path) -> &'static str {
+    if is_zapret2(dir) { "nfqws2" } else { "nfqws" }
 }
 
 /// Linux: версия nfqws («v72.13»).
@@ -176,7 +192,7 @@ pub const GAME_PORTS: &str = "1024-65535";
 pub fn parse_bat(text: &str, dir: &Path, extra: Extra) -> Result<Vec<String>, String> {
     // Склеиваем строки, разорванные «^» в конце.
     let mut joined = String::new();
-    for line in text.lines() {
+    for line in text.lines().filter(|line| !line.trim().is_empty()) {
         let l = line.trim_end();
         if let Some(head) = l.strip_suffix('^') {
             joined.push_str(head);
@@ -186,21 +202,31 @@ pub fn parse_bat(text: &str, dir: &Path, extra: Extra) -> Result<Vec<String>, St
             joined.push('\n');
         }
     }
-    let line = joined
+    let (line, pos, modern) = joined
         .lines()
-        .find(|l| l.to_ascii_lowercase().contains("winws.exe\""))
-        .ok_or("в стратегии нет строки запуска winws.exe")?;
-    let pos = line.to_ascii_lowercase().find("winws.exe\"").unwrap() + "winws.exe\"".len();
+        .find_map(|line| {
+            let lower = line.to_ascii_lowercase();
+            [("winws2.exe\"", true), ("winws.exe\"", false)].into_iter().find_map(|(exe, modern)| {
+                lower.find(exe).map(|pos| (line, pos + exe.len(), modern))
+            })
+        })
+        .ok_or("в стратегии нет строки запуска winws.exe или winws2.exe")?;
     let sep = std::path::MAIN_SEPARATOR;
     let bin = format!("{}{sep}", dir.join("bin").display());
     let lists = format!("{}{sep}", dir.join("lists").display());
+    let lua = format!("{}{sep}", dir.join("lua").display());
     let root = format!("{}{sep}", dir.display());
     let mut rest = line[pos..].to_string();
+    if modern && (rest.contains("%YoutubeWSOptions%") || rest.contains("%YoutubeWSProfile%")) {
+        let (options, profile) = youtube_ws(dir)?;
+        rest = rest.replace("%YoutubeWSOptions%", &options).replace("%YoutubeWSProfile%", &profile);
+    }
     // Game Filter выключен (как по умолчанию в service.bat): порт-заглушка 12.
     let game = if extra.games { GAME_PORTS } else { "12" };
     for (k, v) in [
         ("%BIN%", bin.as_str()),
         ("%LISTS%", lists.as_str()),
+        ("%LUA%", lua.as_str()),
         ("%~dp0", root.as_str()),
         ("%GameFilterTCP%", game),
         ("%GameFilterUDP%", game),
@@ -240,16 +266,65 @@ pub fn parse_bat(text: &str, dir: &Path, extra: Extra) -> Result<Vec<String>, St
     if let Some(ex) = extra.exclude {
         let opt = format!("--ipset-exclude={}", ex.display());
         let mut out = Vec::with_capacity(args.len() + 16);
-        for a in args.drain(..) {
-            if a == "--new" {
+        for (index, profile) in args.split(|arg| arg == "--new").enumerate() {
+            if index != 0 {
+                out.push("--new".to_string());
+            }
+            out.extend_from_slice(profile);
+            // Шаблон может импортироваться в другой шаблон и затем в профиль.
+            // Исключение добавляем только в итоговый профиль, чтобы не регистрировать его дважды.
+            if !modern || (!profile.is_empty() && !profile.iter().any(|arg| arg == "--template" || arg.starts_with("--template="))) {
                 out.push(opt.clone());
             }
-            out.push(a);
         }
-        out.push(opt);
         args = out;
     }
     Ok(args)
+}
+
+/// Прочитать параметры режима из service.bat, не запуская его.
+fn youtube_ws(dir: &Path) -> Result<(String, String), String> {
+    let service = std::fs::read_to_string(dir.join("service.bat"))
+        .map_err(|e| format!("не прочитан service.bat для YouTube WS: {e}"))?;
+    let section = service.lines()
+        .skip_while(|line| line.trim() != ":youtube_ws_status")
+        .skip(1)
+        .take_while(|line| line.trim() != ":youtube_ws_mode");
+    let mode_file = dir.join("utils/youtube_ws.enabled");
+    let configured = match std::fs::read_to_string(mode_file) {
+        Ok(text) => Some(text.lines().find_map(|line| line.strip_prefix("mode=")).unwrap_or("disabled").trim().to_ascii_lowercase()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("не прочитана настройка YouTube WS: {e}")),
+    };
+    let default = section.clone().find_map(|line| {
+        line.trim().strip_prefix("if not exist ")?.split_once("set \"YoutubeWSRequestedMode=")?.1.strip_suffix('"')
+    }).ok_or("в service.bat нет режима YouTube WS по умолчанию")?;
+    let requested = configured.as_deref().unwrap_or(default);
+    let Some(mode) = section.clone()
+        .filter_map(|line| line.trim().strip_prefix("call :youtube_ws_mode "))
+        .map(split_args)
+        .find(|args| args.first().is_some_and(|mode| mode.eq_ignore_ascii_case(requested)))
+    else {
+        return Ok((String::new(), String::new()));
+    };
+    if requested == "disabled" {
+        return Ok((String::new(), String::new()));
+    }
+    let assignment = |name| section.clone().find_map(|line| {
+        line.trim().strip_prefix(name)?.strip_suffix('"').filter(|value| !value.is_empty())
+    });
+    let mut options = assignment("set \"YoutubeWSOptions=")
+        .ok_or("в service.bat нет параметров YouTube WS")?
+        .replace("..\\lua\\", "%LUA%");
+    if let Some(extra) = mode.get(2) {
+        options.push(' ');
+        options.push_str(extra);
+    }
+    let actions = mode.get(1).ok_or("в service.bat нет действий YouTube WS")?;
+    let profile = assignment("set \"YoutubeWSProfile=")
+        .ok_or("в service.bat нет профиля YouTube WS")?
+        .replace("%YoutubeWSActions%", actions);
+    Ok((options, profile))
 }
 
 /// Игровые порты — на любые адреса. В стратегиях сборки игровые порты стоят в профилях с
@@ -469,16 +544,49 @@ pub fn write_user_lists(dir: &Path, lists: &UserLists) -> (PathBuf, PathBuf) {
 // ---------------------------------------------------------------- запуск winws
 
 #[cfg(windows)]
-pub(crate) fn winws_arg<'a>(arg: &'a str, dir: &Path) -> std::borrow::Cow<'a, str> {
+fn winws_arg<'a>(arg: &'a str, dir: &Path) -> std::borrow::Cow<'a, str> {
     let Some((option, value)) = arg.split_once('=') else { return arg.into() };
+    let (marker, value) = match (option, value.strip_prefix('@')) {
+        ("--lua-init", Some(path)) => ("@", path),
+        _ => ("", value),
+    };
     let Ok(path) = Path::new(value).strip_prefix(dir) else { return arg.into() };
-    if path.starts_with("bin") || path.starts_with("lists") {
+    if path.starts_with("bin") || path.starts_with("lists") || path.starts_with("lua") {
         // Cygwin разбирает апострофы в незаключённых в кавычки путях.
         // Рабочая папка winws — bin, поэтому общий путь до сборки не нужен.
         let path = path.to_string_lossy().replace('/', "\\");
-        return format!(r"{option}=..\{path}").into();
+        return format!(r"{option}={marker}..\{path}").into();
     }
     arg.into()
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_command(dir: &Path) -> Command {
+    let mut cmd = Command::new(windows_engine(dir));
+    cmd.current_dir(dir.join("bin")).stdin(Stdio::null());
+    if is_zapret2(dir) {
+        cmd.arg("--chdir");
+    }
+    crate::sys::hide_window(&mut cmd);
+    cmd
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_args(cmd: &mut Command, dir: &Path, args: &[String]) {
+    for arg in args {
+        cmd.arg(winws_arg(arg, dir).as_ref());
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_check(cmd: &mut Command) -> std::io::Result<std::process::Output> {
+    let output = cmd.output()?;
+    // Cygwin иногда завершает короткий проверочный запуск до разбора параметров.
+    if output.status.code().is_some_and(|code| code as u32 == 0xc0000142) {
+        std::thread::sleep(Duration::from_millis(200));
+        return cmd.output();
+    }
+    Ok(output)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -500,20 +608,21 @@ impl Winws {
     }
 
     fn spawn(dir: &Path, args: &[String], on_log: impl Fn(String) + Send + Sync + 'static) -> Result<Self, String> {
-        let bin = dir.join("bin");
-        let exe = bin.join("winws.exe");
+        let exe = windows_engine(dir);
         if !exe.exists() {
             return Err(format!("нет {}", exe.display()));
         }
-        let mut cmd = Command::new(&exe);
         #[cfg(windows)]
-        for arg in args {
-            cmd.arg(&*winws_arg(arg, dir));
-        }
+        let mut cmd = windows_command(dir);
+        #[cfg(windows)]
+        windows_args(&mut cmd, dir, args);
         #[cfg(not(windows))]
-        cmd.args(args);
-        cmd.current_dir(&bin).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        crate::sys::hide_window(&mut cmd);
+        let mut cmd = {
+            let mut cmd = Command::new(&exe);
+            cmd.current_dir(dir.join("bin")).stdin(Stdio::null()).args(args);
+            cmd
+        };
+        cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         let mut child = cmd.spawn().map_err(|e| format!("winws не запустился: {e}"))?;
         // winws умрёт вместе с Foxray, даже при падении.
         #[cfg(windows)]
@@ -581,15 +690,15 @@ pub struct Winws {
 #[cfg(target_os = "linux")]
 impl Winws {
     pub fn start(dir: &Path, args: &[String], on_log: impl Fn(String) + Send + Sync + 'static) -> Result<Self, String> {
-        let nfqws = dir.join("nfqws");
+        let nfqws = linux_engine(dir);
         if !nfqws.exists() {
             return Err(format!("нет {}", nfqws.display()));
         }
         if !crate::nfq::helper_ready() {
             return Err("нужны права root — подтверди паролем".into());
         }
-        let (args, tcp, udp) = crate::nfq::plan(args)?;
-        let pid = crate::nfq::start(&nfqws, args, tcp, udp, std::sync::Arc::new(on_log))?;
+        let (args, ports) = crate::nfq::plan(args)?;
+        let pid = crate::nfq::start(&nfqws, args, ports, std::sync::Arc::new(on_log))?;
         std::thread::sleep(Duration::from_millis(300));
         if let Some(code) = crate::nfq::take_exited() {
             return Err(format!("nfqws сразу завершился (код {code}) — подробности в журнале"));
@@ -641,12 +750,15 @@ pub fn foreign_winws(ours: &[u32]) -> Vec<u32> {
         return Vec::new();
     }
     let mut cmd = Command::new("tasklist");
-    cmd.args(["/FI", "IMAGENAME eq winws.exe", "/FO", "CSV", "/NH"]);
+    cmd.args(["/FO", "CSV", "/NH"]);
     crate::sys::hide_window(&mut cmd);
     let Ok(out) = cmd.output() else { return Vec::new() };
     crate::sys::decode_oem(&out.stdout)
         .lines()
-        .filter(|l| l.to_ascii_lowercase().starts_with("\"winws.exe\""))
+        .filter(|l| l.split(',').next().is_some_and(|name| {
+            let name = name.trim_matches('"');
+            name.eq_ignore_ascii_case("winws.exe") || name.eq_ignore_ascii_case("winws2.exe")
+        }))
         .filter_map(|l| l.split("\",\"").nth(1)?.trim_matches('"').parse::<u32>().ok())
         .filter(|pid| !ours.contains(pid))
         .collect()
@@ -715,40 +827,87 @@ pub fn download(dir: &Path, version: &str, mut progress: impl FnMut(InstallProgr
 
     let parent = dir.parent().ok_or("нет папки программы")?;
     let tmp = parent.join(format!("{FOLDER}.new"));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    unpack(&data, &tmp).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
-    })?;
-    // Linux: сама программа обхода — nfqws из bol-van/zapret (в сборке Flowseal только winws.exe).
-    #[cfg(target_os = "linux")]
-    crate::nfq::download_nfqws(&tmp).inspect_err(|_| {
-        let _ = std::fs::remove_dir_all(&tmp);
-    })?;
-    if !installed(&tmp) {
-        let _ = std::fs::remove_dir_all(&tmp);
-        return Err("в архиве нет winws.exe или стратегий — формат сборки изменился".into());
-    }
-    // Переносим свои файлы из старой папки.
-    if dir.exists() {
-        for name in ["ipset-exclude-user.txt", "list-general-user.txt", "list-exclude-user.txt", EXCLUDE_FILE] {
-            let from = dir.join("lists").join(name);
-            if from.exists() {
-                let _ = std::fs::copy(&from, tmp.join("lists").join(name));
-            }
+    if let Err(e) = std::fs::remove_dir_all(&tmp) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            return Err(format!("не удалось очистить {}: {e}", tmp.display()));
         }
+    }
+    std::fs::create_dir(&tmp).map_err(|e| e.to_string())?;
+    prepare_install(&data, dir, &tmp).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(&tmp);
+    })?;
+    if dir.exists() {
         let old = parent.join(format!("{FOLDER}.old"));
         let _ = std::fs::remove_dir_all(&old);
         std::fs::rename(dir, &old).map_err(|e| format!("старая папка zapret занята ({e}) — закрой zapret и попробуй снова"))?;
         if let Err(e) = std::fs::rename(&tmp, dir) {
-            let _ = std::fs::rename(&old, dir);
+            if let Err(restore) = std::fs::rename(&old, dir) {
+                return Err(format!("установка не завершена ({e}), прежняя сборка в {} ({restore})", old.display()));
+            }
             return Err(e.to_string());
         }
         let _ = std::fs::remove_dir_all(&old);
     } else {
         std::fs::rename(&tmp, dir).map_err(|e| e.to_string())?;
     }
-    ensure_user_lists(dir);
+    Ok(())
+}
+
+fn prepare_install(data: &[u8], current: &Path, stage: &Path) -> Result<(), String> {
+    unpack(data, stage)?;
+    let modern = is_zapret2(stage);
+    if !windows_engine(stage).is_file() || strategies(stage).is_empty() {
+        return Err("в архиве нет движка Windows или стратегий zapret".into());
+    }
+    for path in [
+        "lists/ipset-exclude-user.txt",
+        "lists/list-general-user.txt",
+        "lists/list-exclude-user.txt",
+        "lists/ipset-exclude-foxray.txt",
+        "utils/youtube_ws.enabled",
+    ] {
+        let from = current.join(path);
+        if from.is_file() {
+            let to = stage.join(path);
+            std::fs::create_dir_all(to.parent().unwrap()).map_err(|e| e.to_string())?;
+            std::fs::copy(&from, &to).map_err(|e| format!("не перенесён {path}: {e}"))?;
+        }
+    }
+    ensure_user_lists(stage);
+    #[cfg(target_os = "linux")]
+    crate::nfq::download_nfqws(stage, modern)?;
+    if modern {
+        validate_strategies(stage)?;
+    }
+    Ok(())
+}
+
+fn validate_strategies(dir: &Path) -> Result<(), String> {
+    for strategy in strategies(dir) {
+        let text = std::fs::read_to_string(&strategy.file).map_err(|e| e.to_string())?;
+        let args = parse_bat(&text, dir, Extra::default()).map_err(|e| format!("{}: {e}", strategy.title))?;
+        if !args.iter().any(|arg| arg.starts_with("--lua-init=")) {
+            return Err(format!("{}: ожидается стратегия zapret2 с Lua", strategy.title));
+        }
+        #[cfg(windows)]
+        let output = {
+            let mut cmd = windows_command(dir);
+            cmd.arg("--dry-run");
+            windows_args(&mut cmd, dir, &args);
+            windows_check(&mut cmd).map_err(|e| e.to_string())
+        };
+        #[cfg(target_os = "linux")]
+        let output = crate::nfq::dry_run(&linux_engine(dir), &args);
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            let output = output.map_err(|e| format!("{}: {e}", strategy.title))?;
+            if !output.status.success() {
+                let error = String::from_utf8_lossy(&output.stderr);
+                let message = error.lines().find(|line| !line.trim().is_empty()).unwrap_or("движок отверг параметры");
+                return Err(format!("{}: {message} ({})", strategy.title, output.status));
+            }
+        }
+    }
     Ok(())
 }
 
@@ -914,9 +1073,50 @@ mod tests {
         let _ = std::fs::remove_dir_all(&to);
         std::fs::create_dir_all(&to).unwrap();
         unpack(&data, &to).unwrap();
-        assert!(installed(&to));
+        assert!(windows_engine(&to).is_file());
+        assert!(!strategies(&to).is_empty());
         assert!(version(&to).is_some());
         let _ = std::fs::remove_dir_all(&to);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn flowseal2_install_and_check_strategies() {
+        let Some(zip) = std::env::var_os("ZAPRET_V2_ARCHIVE").map(PathBuf::from) else { return };
+        let qa = tempfile::Builder::new().prefix("foxray's zapret2 ").tempdir_in(zip.parent().unwrap()).unwrap();
+        let current = qa.path().join("current");
+        let stage = qa.path().join("stage");
+        std::fs::create_dir_all(current.join("lists")).unwrap();
+        std::fs::write(current.join("lists/list-general-user.txt"), "example.org\n").unwrap();
+        prepare_install(&std::fs::read(zip).unwrap(), &current, &stage).unwrap();
+        assert!(installed(&stage));
+        assert_eq!(std::fs::read_to_string(stage.join("lists/list-general-user.txt")).unwrap(), "example.org\n");
+        let exclude = write_exclude(&stage, &[]);
+        let user = UserLists { hosts: vec!["example.com".into()], ips: vec!["198.51.100.10/32".into()] };
+        let (hostlist, ipset) = write_user_lists(&stage, &user);
+        let list = strategies(&stage);
+        for mode in ["disabled", "ws-fake", "ws-disorder", "ws-disorder2"] {
+            std::fs::write(stage.join("utils/youtube_ws.enabled"), format!("mode={mode}\n")).unwrap();
+            for games in [false, true] {
+                let extra = Extra { exclude: Some(&exclude), hostlist: Some(&hostlist), ipset: Some(&ipset), games };
+                for strategy in &list {
+                    let args = parse_bat(&std::fs::read_to_string(&strategy.file).unwrap(), &stage, extra).unwrap();
+                    assert_eq!(args.iter().any(|arg| arg == "--name=GooglevideoWS"), mode != "disabled");
+                    assert!(args.iter().any(|arg| arg.ends_with(USER_HOSTLIST)));
+                    assert!(args.iter().any(|arg| arg.ends_with(EXCLUDE_FILE)));
+                    let mut cmd = windows_command(&stage);
+                    cmd.arg("--dry-run");
+                    windows_args(&mut cmd, &stage, &args);
+                    let output = windows_check(&mut cmd).unwrap();
+                    assert!(output.status.success(), "{} ({mode}, games={games}): {}\n{}", strategy.id, output.status, String::from_utf8_lossy(&output.stderr));
+                    if mode == "ws-disorder" && !games {
+                        let scoped = crate::zapret_probe::scoped_args(&stage, &args, true).unwrap();
+                        assert!(scoped.iter().any(|arg| arg.starts_with("--wf-raw-filter=")));
+                        assert!(scoped.iter().any(|arg| arg == "--wf-tcp-empty=1"));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
