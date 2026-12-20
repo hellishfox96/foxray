@@ -1,4 +1,4 @@
-//! Данные карточки трафика. Дуги строятся в координатах 110 × 110.
+//! Данные карточки трафика. Дуги строятся в координатах 104 × 104.
 use super::{AppWindow, TrafficPart, TrafficSummary};
 use foxray::runner::{human_bytes, human_speed};
 use slint::{ModelRc, SharedString, VecModel};
@@ -17,8 +17,8 @@ fn arc(start: f64, length: f64) -> String {
     let point = |angle: f64, radius: f64| {
         format!(
             "{:.3} {:.3}",
-            55.0 + radius * angle.sin(),
-            55.0 - radius * angle.cos()
+            52.0 + radius * angle.sin(),
+            52.0 - radius * angle.cos()
         )
     };
     let end = start + length;

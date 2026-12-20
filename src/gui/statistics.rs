@@ -33,6 +33,7 @@ pub struct History {
     data: db::Batch,
     active: i64,
     label: String,
+    vpn: bool,
     totals: (u64, u64),
     seen: HashMap<String, (u64, u64)>,
     clock: Instant,
@@ -47,6 +48,7 @@ impl History {
             data: Default::default(),
             active: 0,
             label: String::new(),
+            vpn: false,
             totals: (0, 0),
             seen: HashMap::new(),
             clock: Instant::now(),
@@ -65,6 +67,13 @@ impl History {
         self.entry(db::SESSION, self.label.clone(), self.active)
     }
     pub fn begin(&mut self, label: String) {
+        self.start(label, true);
+    }
+    pub fn begin_system(&mut self) {
+        self.start("Без VPN".into(), false);
+    }
+    fn start(&mut self, label: String, vpn: bool) {
+        self.vpn = vpn;
         self.active = Local::now().timestamp_millis();
         self.label = label;
         self.clock = Instant::now();
@@ -72,7 +81,7 @@ impl History {
         self.seen.clear();
         self.last_ip.clear();
         if !self.options.disabled {
-            self.total().count += 1;
+            if self.vpn { self.total().count += 1; }
             self.session().count += 1;
         }
     }
@@ -83,7 +92,7 @@ impl History {
         let secs = self.clock.elapsed().as_secs();
         self.clock += std::time::Duration::from_secs(secs);
         if !self.options.disabled && secs > 0 {
-            self.total().seconds += secs;
+            if self.vpn { self.total().seconds += secs; }
             self.session().seconds += secs;
         }
     }
@@ -417,6 +426,18 @@ pub fn setup(ui: &AppWindow) {
         }
         request(&ui, Action::Apply);
     });
+}
+#[test]
+fn system_session_keeps_vpn_counters_separate() {
+    let mut h = History::new(Options::default());
+    h.begin_system();
+    h.clock -= std::time::Duration::from_secs(10);
+    h.sample(1024, 512, &[], &conns::ZapMatch::default());
+    h.elapsed();
+    assert_eq!(h.total().down, 1024);
+    assert_eq!(h.total().seconds, 0);
+    assert_eq!(h.total().count, 0);
+    assert!(h.session().seconds >= 10);
 }
 #[test]
 fn counter_baselines_survive_clearing_and_reconnect() {

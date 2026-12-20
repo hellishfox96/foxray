@@ -37,14 +37,10 @@ pub struct AppSettings {
     pub lan_bypass: bool,
     /// Удалённый рабочий стол (RDP) мимо VPN.
     pub remote_direct: bool,
-    pub vpn_only_apps: Vec<String>,
-    pub vpn_only_wfp: bool,
     pub selected: Option<usize>,
     /// Подключаться сразу при запуске программы.
     pub connect_on_start: bool,
     pub subscriptions: Vec<Subscription>,
-    /// Подсказку «я в трее» уже показывали.
-    pub tray_hint_shown: bool,
     /// Кнопка «Закрыть»: 0 — в трей, 1 — в панель задач, 2 — выход.
     pub close_action: i32,
     /// Свой DNS-сервер включён.
@@ -53,7 +49,6 @@ pub struct AppSettings {
     pub dns_address: String,
     /// Zapret включён (только Windows).
     pub zapret_enabled: bool,
-    pub zapret_direct: bool,
     /// Стратегия zapret — имя .bat без расширения: «general (ALT3)».
     pub zapret_strategy: String,
     /// Требуется первый успешный подбор после установки сборки из Foxray.
@@ -109,7 +104,7 @@ pub struct StatisticsSettings {
 
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { statistics: StatisticsSettings::default(), lan_bypass: true, remote_direct: true, vpn_only_apps: Vec::new(), vpn_only_wfp: false, selected: None, connect_on_start: false, subscriptions: Vec::new(), tray_hint_shown: false, close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_direct: false, zapret_strategy: "general".into(), zapret_needs_strategy: false, zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
+        Self { statistics: StatisticsSettings::default(), lan_bypass: true, remote_direct: true, selected: None, connect_on_start: false, subscriptions: Vec::new(), close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_strategy: "general".into(), zapret_needs_strategy: false, zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
     }
 }
 
@@ -182,12 +177,13 @@ mod tests {
     use super::AppSettings;
 
     #[test]
-    fn old_settings_load_without_the_restart_toggle() {
-        let old = r#"{"connect_on_start":true,"protect_rule_restart":false,"vpn_only_wfp":true}"#;
+    fn old_settings_ignore_retired_options() {
+        let old = r#"{"connect_on_start":true,"protect_rule_restart":false,"vpn_only_wfp":true,"vpn_only_apps":["demo.exe"],"tray_hint_shown":true}"#;
         let settings: AppSettings = serde_json::from_str(old).unwrap();
         let saved = serde_json::to_string(&settings).unwrap();
         assert!(!saved.contains("protect_rule_restart"));
         assert!(settings.connect_on_start);
-        assert!(settings.vpn_only_wfp);
+        assert!(!saved.contains("vpn_only_"));
+        assert!(!saved.contains("tray_hint_shown"));
     }
 }

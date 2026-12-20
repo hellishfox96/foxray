@@ -21,7 +21,6 @@ pub struct EditState {
 pub struct Field {
     pub key: &'static str,
     pub label: &'static str,
-    pub hint: &'static str,
     /// 0 текст, 1 переключатель, 2 выбор
     pub kind: i32,
     /// Для выбора: (значение, подпись)
@@ -31,8 +30,8 @@ pub struct Field {
 const SECURITY: &[(&str, &str)] = &[("reality", "Reality"), ("tls", "TLS"), ("none", "Нет")];
 const TRANSPORT: &[(&str, &str)] = &[("tcp", "TCP"), ("grpc", "gRPC"), ("ws", "WS"), ("httpupgrade", "HTTPUpgrade")];
 
-const fn text(key: &'static str, label: &'static str, hint: &'static str) -> Field {
-    Field { key, label, hint, kind: 0, options: &[] }
+const fn text(key: &'static str, label: &'static str) -> Field {
+    Field { key, label, kind: 0, options: &[] }
 }
 
 impl EditState {
@@ -72,47 +71,47 @@ impl EditState {
     /// Какие поля показывать — зависит от протокола и выбранных вариантов.
     pub fn fields(&self) -> Vec<Field> {
         let mut f = vec![
-            text("name", "Название", "как сервер будет называться в списке"),
-            text("server", "Адрес", "IP или домен сервера"),
-            text("port", "Порт", "обычно 443"),
+            text("name", "Название"),
+            text("server", "Адрес"),
+            text("port", "Порт"),
         ];
         if self.proto == 0 {
-            f.push(text("user", "UUID", "идентификатор пользователя"));
-            f.push(Field { key: "security", label: "Защита", hint: "", kind: 2, options: SECURITY });
+            f.push(text("user", "UUID"));
+            f.push(Field { key: "security", label: "Защита", kind: 2, options: SECURITY });
             match self.get("security") {
                 "reality" => {
-                    f.push(text("sni", "SNI (маскировочный сайт)", "например, www.microsoft.com"));
-                    f.push(text("pbk", "Публичный ключ (pbk)", "из настроек сервера"));
-                    f.push(text("sid", "Short ID (sid)", "можно оставить пустым"));
-                    f.push(text("fp", "Отпечаток браузера (fp)", "chrome, firefox, safari…"));
-                    f.push(text("flow", "Flow", "xtls-rprx-vision или пусто"));
+                    f.push(text("sni", "SNI (маскировочный сайт)"));
+                    f.push(text("pbk", "Публичный ключ (pbk)"));
+                    f.push(text("sid", "Short ID (sid)"));
+                    f.push(text("fp", "Отпечаток браузера (fp)"));
+                    f.push(text("flow", "Flow"));
                 }
                 "tls" => {
-                    f.push(text("sni", "SNI", "домен сертификата"));
-                    f.push(text("fp", "Отпечаток браузера (fp)", "можно оставить пустым"));
-                    f.push(text("alpn", "ALPN", "например, h2,http/1.1"));
-                    f.push(Field { key: "allowInsecure", label: "Не проверять сертификат", hint: "небезопасно", kind: 1, options: &[] });
-                    f.push(text("flow", "Flow", "xtls-rprx-vision или пусто"));
+                    f.push(text("sni", "SNI"));
+                    f.push(text("fp", "Отпечаток браузера (fp)"));
+                    f.push(text("alpn", "ALPN"));
+                    f.push(Field { key: "allowInsecure", label: "Не проверять сертификат", kind: 1, options: &[] });
+                    f.push(text("flow", "Flow"));
                 }
                 _ => {}
             }
-            f.push(Field { key: "type", label: "Транспорт", hint: "", kind: 2, options: TRANSPORT });
+            f.push(Field { key: "type", label: "Транспорт", kind: 2, options: TRANSPORT });
             match self.get("type") {
-                "grpc" => f.push(text("serviceName", "gRPC service name", "")),
+                "grpc" => f.push(text("serviceName", "gRPC service name")),
                 "ws" | "httpupgrade" => {
-                    f.push(text("path", "Путь", "например, /ws"));
-                    f.push(text("host", "Host", "можно оставить пустым"));
+                    f.push(text("path", "Путь"));
+                    f.push(text("host", "Host"));
                 }
                 _ => {}
             }
         } else {
-            f.push(text("user", "Пароль", "пароль пользователя Hysteria2"));
-            f.push(text("sni", "SNI", "домен сертификата"));
-            f.push(Field { key: "insecure", label: "Не проверять сертификат", hint: "для самоподписанных", kind: 1, options: &[] });
-            f.push(text("obfs-password", "Пароль обфускации (salamander)", "пусто — без обфускации"));
-            f.push(text("mport", "Прыжки по портам", "например, 20000-30000"));
-            f.push(text("upmbps", "Отдача, Мбит/с", "пусто — автоматически"));
-            f.push(text("downmbps", "Загрузка, Мбит/с", "пусто — автоматически"));
+            f.push(text("user", "Пароль"));
+            f.push(text("sni", "SNI"));
+            f.push(Field { key: "insecure", label: "Не проверять сертификат", kind: 1, options: &[] });
+            f.push(text("obfs-password", "Пароль обфускации (salamander)"));
+            f.push(text("mport", "Прыжки по портам"));
+            f.push(text("upmbps", "Отдача, Мбит/с"));
+            f.push(text("downmbps", "Загрузка, Мбит/с"));
         }
         f
     }

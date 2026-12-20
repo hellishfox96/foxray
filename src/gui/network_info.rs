@@ -184,7 +184,7 @@ fn check_public_ip(weak: &Weak<AppWindow>, check: Check, connection: &'static st
         }
         match public {
             Ok(public) => {
-                with_app(|app| app.history.ip(public.ip.to_string()));
+                with_app(|app| if app.conn_state == 2 { app.history.ip(public.ip.to_string()); });
                 ui.set_public_ip(public.ip.to_string().into());
                 ui.set_public_ip_flag(
                     public
@@ -256,7 +256,7 @@ struct PublicIp {
     country_code: Option<String>,
 }
 
-fn country_flag(code: &str) -> Option<Image> {
+pub(super) fn country_flag(code: &str) -> Option<Image> {
     if code.len() != 2 || !code.bytes().all(|byte| byte.is_ascii_alphabetic()) {
         return None;
     }

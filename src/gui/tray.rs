@@ -3,55 +3,17 @@
 use tray_icon::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tray_icon::{Icon, TrayIcon, TrayIconBuilder};
 
-/// Снимок состояния для трея (своё, без ссылок — в Linux его передают в поток GTK).
 #[derive(Clone)]
-#[cfg_attr(windows, allow(dead_code))]
-pub struct TrayData {
+pub struct TrayState {
     pub conn_state: i32,
-    pub status: String,
     pub servers: Vec<String>,
     pub selected: Option<usize>,
     pub autostart: bool,
-}
-
-pub struct TrayState<'a> {
-    pub conn_state: i32,
-    pub status: &'a str,
-    pub servers: Vec<String>,
-    pub selected: Option<usize>,
-    pub autostart: bool,
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-impl TrayState<'_> {
-    fn owned(&self) -> TrayData {
-        TrayData {
-            conn_state: self.conn_state,
-            status: self.status.to_string(),
-            servers: self.servers.clone(),
-            selected: self.selected,
-            autostart: self.autostart,
-        }
-    }
-}
-
-#[cfg_attr(windows, allow(dead_code))]
-impl TrayData {
-    fn view(&self) -> TrayState<'_> {
-        TrayState {
-            conn_state: self.conn_state,
-            status: &self.status,
-            servers: self.servers.clone(),
-            selected: self.selected,
-            autostart: self.autostart,
-        }
-    }
 }
 
 fn build(st: &TrayState) -> Result<TrayIcon, String> {
     TrayIconBuilder::new()
         .with_icon(make_icon(st.conn_state))
-        .with_tooltip(tooltip(st))
         .with_menu(Box::new(build_menu(st)))
         .with_menu_on_left_click(false)
         .build()
@@ -60,7 +22,6 @@ fn build(st: &TrayState) -> Result<TrayIcon, String> {
 
 fn apply(icon: &TrayIcon, st: &TrayState) {
     let _ = icon.set_icon(Some(make_icon(st.conn_state)));
-    let _ = icon.set_tooltip(Some(tooltip(st)));
     icon.set_menu(Some(Box::new(build_menu(st))));
 }
 
@@ -80,10 +41,6 @@ impl Tray {
         apply(&self.icon, st);
     }
 
-    /// Подсказка при наведении на иконку (до следующего обновления состояния).
-    pub fn set_tooltip_hint(&self, text: &str) {
-        let _ = self.icon.set_tooltip(Some(text.chars().take(120).collect::<String>()));
-    }
 }
 
 // ---------------------------------------------------------------- Linux
@@ -92,8 +49,7 @@ impl Tray {
 // События меню приходят как обычно — через общий MenuEvent::receiver().
 #[cfg(target_os = "linux")]
 enum Msg {
-    Update(TrayData),
-    Tooltip(String),
+    Update(TrayState),
     Quit,
 }
 
@@ -108,7 +64,7 @@ impl Tray {
         use gtk::glib;
         let (tx, rx) = std::sync::mpsc::channel::<Msg>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<(), String>>();
-        let first = st.owned();
+        let first = st.clone();
         std::thread::Builder::new()
             .name("foxray-tray".into())
             .spawn(move || {
@@ -116,7 +72,7 @@ impl Tray {
                     let _ = ready_tx.send(Err(format!("GTK не запустился: {e}")));
                     return;
                 }
-                let icon = match build(&first.view()) {
+                let icon = match build(&first) {
                     Ok(i) => i,
                     Err(e) => {
                         let _ = ready_tx.send(Err(e));
@@ -127,10 +83,7 @@ impl Tray {
                 glib::timeout_add_local(std::time::Duration::from_millis(100), move || {
                     loop {
                         match rx.try_recv() {
-                            Ok(Msg::Update(d)) => apply(&icon, &d.view()),
-                            Ok(Msg::Tooltip(t)) => {
-                                let _ = icon.set_tooltip(Some(t));
-                            }
+                            Ok(Msg::Update(d)) => apply(&icon, &d),
                             Ok(Msg::Quit) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                                 let _ = icon.set_visible(false);
                                 gtk::main_quit();
@@ -150,13 +103,9 @@ impl Tray {
     }
 
     pub fn update(&self, st: &TrayState) {
-        let _ = self.tx.send(Msg::Update(st.owned()));
+        let _ = self.tx.send(Msg::Update(st.clone()));
     }
 
-    /// Подсказка при наведении (большинство панелей Linux её не показывают).
-    pub fn set_tooltip_hint(&self, text: &str) {
-        let _ = self.tx.send(Msg::Tooltip(text.chars().take(120).collect()));
-    }
 }
 
 #[cfg(target_os = "linux")]
@@ -164,12 +113,6 @@ impl Drop for Tray {
     fn drop(&mut self) {
         let _ = self.tx.send(Msg::Quit);
     }
-}
-
-fn tooltip(st: &TrayState) -> String {
-    // Подсказка в трее Windows ограничена ~127 символами.
-    let t = format!("Foxray — {}", st.status);
-    t.chars().take(120).collect()
 }
 
 fn build_menu(st: &TrayState) -> Menu {

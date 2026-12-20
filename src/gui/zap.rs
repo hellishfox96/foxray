@@ -15,7 +15,7 @@ pub(super) struct ZapState {
     #[cfg(windows)]
     background: background::State,
     /// Запущенный нами winws.exe.
-    pub(super) winws: Option<zapret::Winws>,
+    winws: Option<zapret::Winws>,
     /// Адреса VPN-сервера — zapret их не трогает.
     ips: Vec<IpAddr>,
     /// Идёт подбор стратегии (флаг отмены).
@@ -326,17 +326,6 @@ pub(super) fn setup(ui: &AppWindow) {
     });
 
     let w = ui.as_weak();
-    ui.on_zapret_direct_toggled(move |on| {
-        let ui = w.unwrap();
-        with_app(|app| {
-            app.settings.zapret_direct = on;
-            app.direct.failed = false;
-            let _ = app.store.save_settings(&app.settings);
-        });
-        refresh(&ui);
-        direct::sync(&ui);
-    });
-    let w = ui.as_weak();
     ui.on_zapret_autostart_toggled(move |on| {
         let ui = w.unwrap();
         with_app(|app| {
@@ -357,12 +346,10 @@ pub(super) fn setup(ui: &AppWindow) {
         }
         with_app(|app| {
             app.settings.zapret_enabled = on;
-            app.direct.failed = false;
             app.zap.refused = false; // явное действие — можно снова спросить пароль (Linux)
             let _ = app.store.save_settings(&app.settings);
         });
         apply(&ui);
-        direct::sync(&ui);
         // Списки zapret идут «напрямую» только при включённом zapret — нужен новый конфиг.
         if with_app(|app| app.runner.is_some()) {
             reconnect(&ui);
@@ -513,7 +500,6 @@ pub(super) fn refresh(ui: &AppWindow) {
         ui.set_zapret_suggestion(z.background.suggestion().into());
         let sel = &app.settings.zapret_strategy;
         let sel_title = zapret::title_of(sel);
-        ui.set_zapret_direct(app.settings.zapret_direct);
         ui.set_zapret_enabled(app.settings.zapret_enabled);
         ui.set_zapret_autostart(app.settings.zapret_autostart);
         ui.set_zapret_installed(installed);

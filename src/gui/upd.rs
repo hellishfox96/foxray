@@ -8,7 +8,7 @@ pub(super) struct UpdState {
     latest: Option<Release>,
     status: String,
     bad: bool,
-    pub(super) busy: bool,
+    busy: bool,
     /// Выпуски для «Что нового».
     releases: Vec<ReleaseInfo>,
     /// Когда проверяли (секунды Unix, 0 — ещё нет).
@@ -127,7 +127,6 @@ fn install(ui: &AppWindow) {
     if with_app(|app| app.upd.busy) || !update::newer(&rel.version, update::VERSION) {
         return;
     }
-    direct::stop(ui);
     // Файл sing-box тоже меняется — VPN на время обновления выключаем.
     if with_app(|app| app.runner.is_some()) {
         disconnect(ui);

@@ -36,11 +36,6 @@ export struct LogRow {
     details: string,
 }
 
-export struct ProcessChoice {
-    name: string,
-    path: string,
-}
-
 export struct RuleCard {
     name: string,
     builtin: bool,
@@ -64,7 +59,6 @@ export struct FieldItem {
     key: string,
     label: string,
     value: string,
-    hint: string,
     kind: int,          // 0 текст, 1 переключатель, 2 выбор
     labels: [string],
     choice: int,
@@ -143,6 +137,8 @@ export global Theme {
     out property <color> text: #eceef2;
     out property <color> muted: #8b93a1;
     out property <color> dim: #5d6573;
+    out property <length> stat-width: 102px;
+    out property <length> stat-gap: 8px;
     out property <color> accent: #ff7a2f;
     out property <color> ok: #2fbf71;
     out property <color> warn: #e7b43c;
@@ -165,7 +161,6 @@ global Icons {
     out property <string> download: "M12 4 L12 15 M7 10.5 L12 15.5 L17 10.5 M5 19.5 L19 19.5";
     out property <string> arrow: "M5 12 L19 12 M13 6 L19 12 L13 18";
     out property <string> shield: "M12 3 L19 6 L19 11 Q19 17.5 12 21 Q5 17.5 5 11 L5 6 Z";
-    out property <string> lock: "M5 10 H19 V21 H5 Z M8 10 V7 A4 4 0 0 1 16 7 V10 M12 14 V17";
     out property <string> block: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M5.6 5.6 L18.4 18.4";
     out property <string> bolt: "M13 2 L4 14 L11 14 L10 22 L19 10 L12 10 Z";
     out property <string> search: "M11 4 A7 7 0 1 0 11 18 A7 7 0 1 0 11 4 Z M20 20 L16.5 16.5";
@@ -181,7 +176,6 @@ global Icons {
     out property <string> app: "M4 5 L20 5 L20 19 L4 19 Z M4 9 L20 9";
     out property <string> layers: "M12 3.5 L20.5 8 L12 12.5 L3.5 8 Z M3.5 12 L12 16.5 L20.5 12 M3.5 16 L12 20.5 L20.5 16";
     out property <string> check: "M5 12.5 L10 17.5 L19 7";
-    out property <string> info: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 11 L12 16.5 M11.6 7.6 A0.4 0.4 0 1 0 12.4 7.6 A0.4 0.4 0 1 0 11.6 7.6 Z";
     out property <string> globe: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M3 12 L21 12 M12 3 C16 7 16 17 12 21 M12 3 C8 7 8 17 12 21";
     out property <string> net: "M3 15 L9 15 L9 20 L3 20 Z M15 15 L21 15 L21 20 L15 20 Z M9 4 L15 4 L15 9 L9 9 Z M12 9 L12 12 M6 15 L6 12 L18 12 L18 15";
     out property <string> alert: "M12 3 A9 9 0 1 0 12 21 A9 9 0 1 0 12 3 Z M12 7 L12 13 M11.5 17 A0.5 0.5 0 1 0 12.5 17 A0.5 0.5 0 1 0 11.5 17 Z";
@@ -199,13 +193,6 @@ global Icons {
 // =====================================================================
 // Мелкие компоненты
 // =====================================================================
-
-/// Всплывающая подсказка: одна на всё окно, рисуется поверх (см. конец AppWindow).
-global Tip {
-    in-out property <string> text;
-    in-out property <length> x;
-    in-out property <length> y;
-}
 
 component Icon inherits Path {
     in property <color> tint: Theme.muted;
@@ -351,52 +338,14 @@ component Section inherits Text {
     letter-spacing: 0.6px;
 }
 
-/// Кружок «i»: наведение (или нажатие) показывает подсказку.
-component InfoDot inherits Rectangle {
-    in property <string> tip;
-    width: 18px;
-    height: 18px;
-    Icon {
-        width: 14px;
-        height: 14px;
-        stroke-width: 1.8px;
-        commands: Icons.info;
-        tint: ita.has-hover || Tip.text == root.tip ? Theme.text : Theme.dim;
-    }
-    ita := TouchArea {
-        mouse-cursor: pointer;
-        changed has-hover => {
-            if self.has-hover {
-                Tip.text = root.tip;
-                Tip.x = root.absolute-position.x + root.width / 2;
-                Tip.y = root.absolute-position.y + root.height;
-            } else if Tip.text == root.tip {
-                Tip.text = "";
-            }
-        }
-        clicked => {
-            if Tip.text == root.tip {
-                Tip.text = "";
-            } else {
-                Tip.text = root.tip;
-                Tip.x = root.absolute-position.x + root.width / 2;
-                Tip.y = root.absolute-position.y + root.height;
-            }
-        }
-    }
-}
-
-/// Заголовок раздела с необязательной подсказкой «i».
 component SectionHead inherits HorizontalLayout {
     in property <string> text;
-    in property <string> tip;
     spacing: 4px;
     alignment: start;
     VerticalLayout {
         alignment: center;
         Section { text: root.text; }
     }
-    if root.tip != "": InfoDot { tip: root.tip; }
 }
 
 /// Маленькая плашка с текстом (итоги сессии и т. п.).
@@ -482,6 +431,7 @@ component CountryFlag inherits Image {
 /// Строка настроек в новом стиле: цветной значок, название, подпись, справа — @children.
 /// first/last — для скруглений подсветки и разделителя в карточке.
 component IRow inherits Rectangle {
+    in property <image> flag;
     in property <string> icon;
     in property <color> tint: Theme.muted;
     in property <string> title;
@@ -489,9 +439,6 @@ component IRow inherits Rectangle {
     in property <string> subtitle;
     in property <color> subtitle-color: Theme.dim;
     in property <bool> clickable: false;
-    out property <bool> hovered: ita.has-hover;
-    /// Подсказка «i» рядом с названием.
-    in property <string> tip;
     in property <bool> first: false;
     in property <bool> last: false;
     callback clicked();
@@ -521,7 +468,8 @@ component IRow inherits Rectangle {
                 height: 28px;
                 border-radius: 8px;
                 background: root.tint.with-alpha(0.14);
-                Icon { width: 14px; height: 14px; commands: root.icon; tint: root.tint; }
+                if root.flag.width > 0: CountryFlag { source: root.flag; width: 24px; height: 20px; }
+                if root.flag.width == 0: Icon { width: 14px; height: 14px; commands: root.icon; tint: root.tint; }
             }
         }
         VerticalLayout {
@@ -529,13 +477,7 @@ component IRow inherits Rectangle {
             spacing: 2px;
             horizontal-stretch: 1;
             min-width: 0px;
-            if root.tip == "": Text { text: root.title; color: root.title-color; font-size: 13px; overflow: elide; }
-            if root.tip != "": HorizontalLayout {
-                spacing: 4px;
-                alignment: start;
-                Text { text: root.title; color: root.title-color; font-size: 13px; overflow: elide; vertical-alignment: center; }
-                InfoDot { tip: root.tip; }
-            }
+            Text { text: root.title; color: root.title-color; font-size: 13px; overflow: elide; }
             if root.subtitle != "": Text { text: root.subtitle; color: root.subtitle-color; font-size: 10.5px; overflow: elide; }
         }
         @children
@@ -678,13 +620,12 @@ component Area inherits Rectangle {
     }
 }
 
-/// Раздел настроек: заголовок, карточка и подсказка стоят плотно друг к другу.
 component Group inherits VerticalLayout {
     spacing: 6px;
 }
 
-/// Подсказка под карточкой — везде одинаковая, выровнена по заголовку раздела.
-component Hint inherits HorizontalLayout {
+/// Статусы, предупреждения и ошибки под карточками.
+component StatusNote inherits HorizontalLayout {
     in property <string> text;
     in property <bool> bad: false;
     Text {
@@ -718,7 +659,7 @@ export struct TrafficSummary { number: string, unit: string, empty: bool, parts:
 component DashboardButton inherits Rectangle {
     in property <string> label;
     callback clicked();
-    width: max(102px, content.preferred-width + 16px);
+    width: max(Theme.stat-width, content.preferred-width + 16px);
     height: 26px;
     border-radius: 8px;
     background: hit.has-hover ? #343a45 : #292e38;
@@ -742,7 +683,7 @@ component SpeedValue inherits Rectangle {
     in property <color> tint;
     in property <string> num;
     in property <string> unit;
-    width: 102px;
+    width: Theme.stat-width;
     height: 26px;
     border-radius: 8px;
     background: hit.has-hover ? #343a45 : #292e38;
@@ -774,11 +715,12 @@ component TrafficRing inherits Rectangle {
     pure function tint(i: int) -> color {
         return i == 0 ? Theme.ok : Theme.accent;
     }
-    // Дуги заданы в координатах 110 × 110, внешний радиус 52, толщина 12.
-    property <length> diameter: 88px;
-    height: root.diameter * 110 / 104;
+    // Дуги заданы в координатах 104 × 104, внешний радиус 52, толщина 12.
+    property <length> diameter: Theme.stat-width;
+    height: root.diameter;
     HorizontalLayout {
-        spacing: 18px;
+        alignment: center;
+        spacing: Theme.stat-gap;
         VerticalLayout {
             alignment: center;
             Rectangle {
@@ -797,7 +739,7 @@ component TrafficRing inherits Rectangle {
                     }
                     if part.path != "": Path {
                         width: root.height; height: root.height;
-                        viewbox-width: 110; viewbox-height: 110;
+                        viewbox-width: 104; viewbox-height: 104;
                         commands: part.path;
                         fill: root.tint(i);
                     }
@@ -816,21 +758,21 @@ component TrafficRing inherits Rectangle {
                 TouchArea {
                     accessible-role: button; accessible-label: "Показать объём выбранного сегмента";
                     mouse-cursor: pointer;
-                    clicked => { root.select-at(self.mouse-x / self.width * 110 - 55, self.mouse-y / self.height * 110 - 55); }
+                    clicked => { root.select-at(self.mouse-x / self.width * 104 - 52, self.mouse-y / self.height * 104 - 52); }
                 }
             }
         }
         Rectangle {
-            horizontal-stretch: 1;
+            width: 2 * Theme.stat-width + Theme.stat-gap;
             height: root.height;
             for line in 4: Rectangle {
-                y: 10px + line * 24px;
+                y: line * (parent.height - 1px) / 3;
                 height: 1px;
                 background: #ffffff0c;
             }
             for curve[i] in [root.down-path, root.up-path]: Path {
-                x: 1px; y: 9px;
-                width: parent.width - 2px; height: 74px;
+                x: 0px; y: 0px;
+                width: parent.width; height: parent.height;
                 viewbox-width: 220; viewbox-height: 74;
                 fit: fill;
                 commands: curve;
@@ -891,7 +833,6 @@ component Card inherits Rectangle {
 
 component NetworkAddressGroup inherits Card {
     in property <string> title;
-    in property <string> tip;
 
     VerticalLayout {
         Rectangle {
@@ -904,10 +845,6 @@ component NetworkAddressGroup inherits Card {
                 padding-right: 12px;
                 spacing: 8px;
                 Text { text: root.title; color: Theme.text; font-size: 12.5px; font-weight: 600; vertical-alignment: center; }
-                if root.tip != "": VerticalLayout {
-                    alignment: center;
-                    InfoDot { tip: root.tip; }
-                }
                 Rectangle { horizontal-stretch: 1; }
             }
         }
@@ -946,7 +883,6 @@ component NetworkDetails inherits VerticalLayout {
     in property <string> public-ip;
     in property <image> public-ip-flag;
     in property <string> internal-ip;
-    in property <bool> connected;
     in property <string> dns-status;
     in property <[RowDetail]> detected-dns;
 
@@ -957,12 +893,10 @@ component NetworkDetails inherits VerticalLayout {
     }
     NetworkAddressGroup {
         title: "Внутренний IP";
-        tip: root.connected ? "IPv4 виртуального адаптера Foxray." : "Локальный адрес, который система выбирает для выхода в интернет.";
         NetworkAddressRow { value: root.internal-ip; }
     }
     NetworkAddressGroup {
         title: "Обнаруженные DNS";
-        tip: "Резолверы, которые ipleak.net увидел во время проверки. Страна и город или регион определяются по IP. У браузеров и других приложений могут быть свои настройки DNS.";
         if root.detected-dns.length == 0: NetworkAddressRow { value: root.dns-status; }
         for resolver in root.detected-dns: NetworkAddressRow {
             value: resolver.value;
@@ -1017,16 +951,10 @@ component Button2 inherits Rectangle {
 
 
 component PickerPanel inherits Rectangle {
-    in property <bool> show-refresh;
-    in property <bool> can-refresh;
-    callback refresh();
     in property <string> title;
     in property <string> icon;
     in property <string> search-placeholder;
-    in property <string> browse-text;
-    in property <bool> browse-pending: false;
     callback search(string);
-    callback browse();
     callback close();
     background: #000000a0;
     opacity: 0;
@@ -1067,18 +995,6 @@ component PickerPanel inherits Rectangle {
                     vertical-alignment: center;
                     overflow: elide;
                 }
-                if root.show-refresh: VerticalLayout {
-                    alignment: center;
-                    IconButton {
-                        icon: Icons.refresh;
-                        size: 30px;
-                        available: root.can-refresh;
-                        tint: self.available ? Theme.muted : Theme.dim;
-                        accessible-role: button;
-                        accessible-label: "Обновить внешний IP и DNS";
-                        clicked => { root.refresh(); }
-                    }
-                }
                 VerticalLayout {
                     alignment: center;
                     IconButton { icon: Icons.close; size: 30px; clicked => { root.close(); } }
@@ -1088,13 +1004,6 @@ component PickerPanel inherits Rectangle {
                 inset: true;
                 placeholder-text: root.search-placeholder;
                 edited(t) => { root.search(t); }
-            }
-            if root.browse-text != "": Button2 {
-                text: root.browse-text;
-                icon: Icons.folder;
-                available: !root.browse-pending;
-                horizontal-stretch: 1;
-                clicked => { root.browse(); }
             }
             @children
         }
@@ -1779,8 +1688,6 @@ export component AppWindow inherits Window {
     in property <string> uptime: "";
     in property <bool> repaint-background;
     in property <bool> has-server: false;
-    in property <string> cur-name;
-    in property <string> cur-desc;
     in property <string> cur-tag;
     in property <string> cur-ping;
     in property <[RouteRow]> routes;
@@ -1804,7 +1711,6 @@ export component AppWindow inherits Window {
     in-out property <int> traffic-selection: -1;
     callback ring-hit(TrafficSummary, float, float) -> int;
     in property <TrafficSummary> traffic-volume;
-    in property <string> totals: "—";
     in property <string> conns: "—";
     in property <int> final-action: 0;
     in property <string> public-ip: "—";
@@ -1813,7 +1719,6 @@ export component AppWindow inherits Window {
     in property <string> dns-status: "—";
     in property <[RowDetail]> detected-dns;
     in property <bool> network-busy: false;
-    property <bool> network-details: false;
 
     callback toggle-connection();
     callback set-mode(int);
@@ -1835,8 +1740,7 @@ export component AppWindow inherits Window {
     // ---- Редактор сервера ----
     in-out property <int> servers-view: 0;  // 0 — список, 1 — редактор
     // ---- Соединения (на главной) ----
-    in-out property <int> home-view: 0;     // 0 — главная, 1 — соединения, 2 — VPN
-    in property <string> entry-address;
+    in-out property <int> home-view: 0;     // 0 — главная, 1 — соединения, 2 — IP и DNS, 3 — статистика
     in property <[ConnRow]> conn-rows;
     in property <string> conn-title;
     in property <string> conn-note;
@@ -1891,21 +1795,7 @@ export component AppWindow inherits Window {
     // ---- Правила ----
     in property <[RuleCard]> rule-cards;
     in property <[RuleCard]> rule-cards-own;
-    in-out property <int> rules-view: 0;   // 0 — списки, 1 — обычный список, 2 — приложения только через VPN
-    in property <[string]> vpn-app-paths;
-    in property <bool> vpn-apps-windows;
-    in property <bool> vpn-apps-file-picker;
-    in property <bool> vpn-apps-filter;
-    in property <string> vpn-apps-summary;
-    in property <string> vpn-apps-status;
-    in-out property <string> vpn-app-input;
-    in-out property <bool> vpn-app-manual;
-    in property <bool> vpn-app-browse-pending;
-    callback vpn-app-add(string);
-    callback vpn-app-pick();
-    callback vpn-app-browse();
-    callback vpn-app-remove(int);
-    callback vpn-apps-filter-toggled(bool);
+    in-out property <int> rules-view: 0;   // 0 — списки, 1 — обычный список
     in property <int> list-sel: -1;
     in-out property <string> list-name;
     in property <bool> list-builtin;
@@ -1923,8 +1813,7 @@ export component AppWindow inherits Window {
     in property <bool> list-draft;
     in property <bool> list-can-save;
     in property <bool> picking: false;
-    in property <[ProcessChoice]> processes;
-    in property <bool> process-picker-paths;
+    in property <[string]> processes;
     in property <bool> process-picker-loading;
 
     callback open-list(int);
@@ -1941,7 +1830,7 @@ export component AppWindow inherits Window {
     callback toggle-zap-build();
     callback pick-process();
     callback process-filter(string);
-    callback process-chosen(string, string);
+    callback process-chosen(string);
     callback close-picker();
 
     // ---- Настройки ----
@@ -1970,9 +1859,10 @@ export component AppWindow inherits Window {
     callback zapret-toggled(bool);
     in property <bool> zapret-autostart: true;
     callback zapret-autostart-toggled(bool);
-    in property <bool> zapret-direct;
-    in property <bool> direct-active;
-    callback zapret-direct-toggled(bool);
+    in property <string> monitor-source;
+    in property <bool> offer-ebpf;
+    in property <bool> ebpf-active;
+    callback enable-ebpf();
     callback zapret-select(int);
     callback zapret-test();
     callback zapret-cancel-test();
@@ -1987,7 +1877,6 @@ export component AppWindow inherits Window {
     in-out property <bool> dns-custom;
     in-out property <string> dns-address;
     in property <string> dns-note;
-    in property <bool> dns-note-bad;
     callback dns-custom-toggled(bool);
     callback dns-address-edited(string);
     in property <[SubItem]> subs;
@@ -2141,12 +2030,6 @@ export component AppWindow inherits Window {
                               : root.state == 1 ? @linear-gradient(120deg, #3a3220 0%, #1c2028 65%)
                               : Theme.card;
                     CornerMasks { width: parent.width; height: parent.height; }
-                    TouchArea {
-                        accessible-role: button;
-                        accessible-label: "Сведения о подключении VPN";
-                        mouse-cursor: pointer;
-                        clicked => { root.home-view = 2; }
-                    }
                     HorizontalLayout {
                         y: 0px;
                         height: 78px;
@@ -2178,17 +2061,17 @@ export component AppWindow inherits Window {
                         VerticalLayout {
                             alignment: center;
                             TagButton {
-                                text: root.has-server ? root.cur-tag : "Подробнее";
+                                text: root.has-server ? root.cur-tag : "Серверы";
                                 plain: !root.has-server;
                                 accessible-role: button;
-                                accessible-label: "Сведения о подключении VPN";
-                                clicked => { root.home-view = 2; }
+                                accessible-label: "Серверы";
+                                clicked => { root.servers-view = 0; root.tab = 1; }
                             }
                         }
                     }
                 }
 
-                if root.restart-guard-active && root.state != 1: Hint {
+                if root.restart-guard-active && root.state != 1: StatusNote {
                     text: "Сеть временно заблокирована до запуска VPN. Чтобы снять блокировку, выключи VPN.";
                 }
 
@@ -2233,7 +2116,7 @@ export component AppWindow inherits Window {
                             Text { text: "ZAPRET"; font-size: 10.5px; color: Theme.muted; letter-spacing: 0.5px; }
                             Text { text: root.zapret-home-title; font-size: 16px; font-weight: 600; color: Theme.text; overflow: elide; }
                             if root.zapret-busy: ZapretInstallProgress { stage: root.zapret-install-stage; percent: root.zapret-install-percent; }
-                            if !root.zapret-busy: Text { text: root.direct-active ? "Direct · TUN без VPN" : root.zapret-home-sub; font-size: 11.5px; color: root.zapret-home-bad ? #ff9a90 : Theme.muted; overflow: elide; }
+                            if !root.zapret-busy: Text { text: root.zapret-home-sub; font-size: 11.5px; color: root.zapret-home-bad ? #ff9a90 : Theme.muted; overflow: elide; }
                         }
                         if !root.zapret-busy: VerticalLayout {
                             alignment: center;
@@ -2277,6 +2160,24 @@ export component AppWindow inherits Window {
                 // ---- Трафик: маршруты + «N соединений» ----
                 Card {
                     VerticalLayout {
+                        HorizontalLayout {
+                            padding-left: 12px;
+                            padding-right: 12px;
+                            padding-top: 8px;
+                            padding-bottom: 8px;
+                            height: 42px;
+                            spacing: 8px;
+                            VerticalLayout {
+                                alignment: center;
+                                Rectangle { width: 3px; height: 16px; border-radius: 1.5px; background: Theme.accent; }
+                            }
+                            Text { text: "Трафик"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
+                            // Без VPN показываем системные соединения.
+                            if root.state != 1: DashboardButton {
+                                label: root.conns != "—" ? root.conns : "Соединения";
+                                clicked => { root.open-conns(); }
+                            }
+                        }
                         for r[i] in root.routes: Rectangle {
                             height: r.sub != "" ? 46px : 40px;
                             background: r.target != 0 && rrta.has-hover ? #ffffff06 : transparent;
@@ -2307,54 +2208,26 @@ export component AppWindow inherits Window {
                                     }
                                 }
                             }
-                            Rectangle { y: parent.height - 1px; height: 1px; x: 12px; width: parent.width - 12px; background: #222731; }
-                        }
-                        HorizontalLayout {
-                            padding-left: 12px;
-                            padding-right: 12px;
-                            padding-top: 8px;
-                            padding-bottom: 8px;
-                            height: 42px;
-                            Text { text: "Трафик"; color: Theme.text; font-size: 14px; font-weight: 600; vertical-alignment: center; horizontal-stretch: 1; }
-                            // Без VPN при включённом Zapret показываем системные соединения.
-                            if (root.state == 2 && root.conns != "—") || (root.state != 1 && root.state != 2 && root.zapret-enabled): DashboardButton {
-                                label: root.conns != "—" ? root.conns : "Соединения";
-                                clicked => { root.open-conns(); }
-                            }
+                            Rectangle { y: 0px; height: 1px; x: 12px; width: parent.width - 12px; background: #222731; }
                         }
                     }
                 }
 
-                network-card := Card {
-                    property <length> action-size: 30px;
-                    VerticalLayout {
-                        network-ip-row := IRow {
-                            min-height: 48px;
-                            first: true;
-                            last: true;
-                            icon: Icons.globe;
-                            title: "Внешний IP";
-                            subtitle: root.public-ip;
-                            subtitle-color: Theme.text;
-                            clickable: true;
-                            clicked => { Tip.text = ""; root.network-details = true; }
-                            HorizontalLayout {
-                                if root.public-ip-flag.width > 0: Rectangle {
-                                    width: network-card.action-size;
-                                    CountryFlag { source: root.public-ip-flag; width: 20px; height: 16px; }
-                                }
-                                Rectangle {
-                                    width: network-ip-row.hovered || root.public-ip-flag.width == 0 ? network-card.action-size : 0px;
-                                    animate width { duration: 120ms; easing: ease-out; }
-                                    clip: true;
-                                    Rectangle {
-                                        x: 0px;
-                                        width: network-card.action-size;
-                                        height: parent.height;
-                                        Icon { width: 15px; height: 15px; commands: Icons.right; tint: Theme.muted; }
-                                    }
-                                }
-                            }
+                Card {
+                    IRow {
+                        min-height: 48px;
+                        first: true;
+                        last: true;
+                        icon: Icons.globe;
+                        flag: root.public-ip-flag;
+                        title: "Внешний IP";
+                        subtitle: root.public-ip;
+                        subtitle-color: Theme.text;
+                        clickable: true;
+                        clicked => { root.home-view = 2; }
+                        VerticalLayout {
+                            alignment: center;
+                            Icon { width: 15px; height: 15px; commands: Icons.right; tint: Theme.muted; }
                         }
                     }
                 }
@@ -2378,7 +2251,7 @@ export component AppWindow inherits Window {
                         }
                         HorizontalLayout {
                             alignment: center;
-                            spacing: 8px;
+                            spacing: Theme.stat-gap;
                             SpeedValue {
                                 units => { root.show-bits = !root.show-bits; }
                                 label: "Загрузка";
@@ -2420,8 +2293,8 @@ export component AppWindow inherits Window {
                             IconButton { icon: Icons.refresh; size: 30px; clicked => { root.stat-read(); } }
                             IconButton { icon: Icons.gear; size: 30px; clicked => { root.stat-settings = true; root.stat-read(); } }
                         }
-                        if !root.stat-enabled: Hint { text: "Сбор выключен. Показывается сохранённая история."; }
-                        if root.stat-error != "": Hint { bad: true; text: root.stat-error; }
+                        if !root.stat-enabled: StatusNote { text: "Сбор выключен. Показывается сохранённая история."; }
+                        if root.stat-error != "": StatusNote { bad: true; text: root.stat-error; }
                         Segmented {
                             items: ["Сегодня", "7 дней", "30 дней", "Всё"];
                             current: root.stat-period;
@@ -2462,7 +2335,7 @@ export component AppWindow inherits Window {
                                     horizontal-alignment: center;
                                     text: root.chart-index >= 0 && root.chart-index < root.stat-bars.length ?
                                         root.stat-bars[root.chart-index].label + "    " + root.stat-bars[root.chart-index].caption :
-                                        root.stat-bars.length > 0 ? root.stat-bars[0].label + "   ·   Выберите столбец   ·   " + root.stat-bars[root.stat-bars.length - 1].label : "Нет данных";
+                                        root.stat-bars.length > 0 ? root.stat-bars[0].label + " — " + root.stat-bars[root.stat-bars.length - 1].label : "Нет данных";
                                 }
                             }
                         }
@@ -2485,18 +2358,15 @@ export component AppWindow inherits Window {
                             current: root.stat-section - 3;
                             changed(i) => { root.stat-section = i + 3; root.stat-read(); }
                         }
-                        if root.stat-section == 2 || root.stat-section == 3: Hint { text: "Оценка по открытым соединениям sing-box. Короткие соединения могут не попасть в список."; }
-                        if root.stat-section == 4: Hint { text: "Результаты проверок активного профиля. Автопроверка работает при открытой главной вкладке."; }
-                        if root.stat-section == 5: Hint { text: "Изменения адреса при проверках сети с активным VPN."; }
-                        if root.stat-rows.length == 0: Hint {
-                            text: (root.stat-section == 2 && !root.stat-apps) || (root.stat-section == 5 && !root.stat-ip) || (root.stat-section == 4 && !root.stat-ping) ? "Сбор выключен. Включите его в настройках статистики." : "За этот период данных пока нет.";
+                        if root.stat-rows.length == 0: StatusNote {
+                            text: (root.stat-section == 2 && !root.stat-apps) || (root.stat-section == 5 && !root.stat-ip) || (root.stat-section == 4 && !root.stat-ping) ? "Сбор выключен." : "За этот период данных пока нет.";
                         }
                         if root.stat-rows.length > 0: Card {
                             VerticalLayout {
                                 for item in root.stat-rows: NetworkAddressRow { value: item.value; caption: item.caption; }
                             }
                         }
-                        if root.stat-rows.length == 100: Hint { text: "Показаны первые 100 записей. Все данные доступны в CSV."; }
+                        if root.stat-rows.length == 100: StatusNote { text: "Показаны первые 100 записей."; }
                         HorizontalLayout {
                             spacing: 8px;
                             Button2 { icon: Icons.download; text: "Экспорт CSV"; clicked => { root.stat-export(); } }
@@ -2529,23 +2399,10 @@ export component AppWindow inherits Window {
                                 clicked => { root.check-network(); }
                             }
                         }
-                        Card {
-                            VerticalLayout {
-                                padding-top: 6px;
-                                padding-bottom: 6px;
-                                ConnectionLine { label: "VPN"; value: root.status-title; tint: root.state == 2 ? Theme.ok : Theme.text; }
-                                if root.has-server: ConnectionLine { label: "Профиль"; value: root.cur-name; }
-                                if root.has-server: ConnectionLine { label: "Сервер"; value: root.entry-address; }
-                                if root.has-server: ConnectionLine { label: "Протокол"; value: root.cur-desc; }
-                                if root.state == 2: ConnectionLine { label: "Время в сети"; value: root.uptime; }
-                                if root.state == 2: ConnectionLine { label: "Трафик"; value: root.totals; }
-                            }
-                        }
                         NetworkDetails {
                             public-ip: root.public-ip;
                             public-ip-flag: root.public-ip-flag;
                             internal-ip: root.internal-ip;
-                            connected: root.state == 2;
                             dns-status: root.dns-status;
                             detected-dns: root.detected-dns;
                         }
@@ -2564,16 +2421,17 @@ export component AppWindow inherits Window {
                 HorizontalLayout {
                     spacing: 6px;
                     Text { text: "Соединения"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                    VerticalLayout {
-                        alignment: center;
-                        InfoDot { tip: root.conn-system ? "VPN выключен — соединения берутся из системы: видны программа, адрес и порт, но без доменов и трафика. Время — сколько соединение открыто с момента, как ты открыл страницу.\n\nzapret — Discord, игры из «Zapret → Игры» и адреса из «Своих сайтов».\nнапрямую — всё остальное. Сайты из списков zapret в браузере (YouTube и т. п.) тоже могут быть здесь: zapret узнаёт их по домену, а система его не знает.\n\n«UDP-сокет» — программа отправляет UDP на разные адреса (игры, голос), куда именно — система не показывает.\n\nПодключи VPN — будут домены, трафик и крестик закрытия." : "Все соединения, открытые сейчас через Foxray. Обновляется каждую секунду, сверху — те, что прокачали больше всего.\n\nМетка справа — куда пошло: VPN, zapret или напрямую. Крестик закрывает соединение (программа обычно сразу откроет новое — так можно проверить, куда оно пойдёт после смены правил)."; }
-                    }
                     Rectangle { horizontal-stretch: 1; }
                     if root.conn-title != "": VerticalLayout { alignment: center; Chip { text: root.conn-title; font-size: 11.5px; tint: root.conn-zapret ? Theme.zap : transparent; } }
                 }
                 Field {
-                    placeholder-text: root.conn-system ? "Поиск: адрес, программа, порт, zapret…" : "Поиск: сайт, программа, VPN, zapret…";
+                    placeholder-text: root.conn-system ? "Поиск: сайт, адрес, программа, порт…" : "Поиск: сайт, программа, VPN, zapret…";
                     edited(t) => { root.conn-search(t); }
+                }
+                if root.conn-system && (root.monitor-source != "" || root.offer-ebpf): HorizontalLayout {
+                    spacing: 6px;
+                    Text { text: root.monitor-source; color: Theme.muted; font-size: 11.5px; vertical-alignment: center; overflow: elide; }
+                    if root.offer-ebpf: Button2 { text: root.ebpf-active ? "Выключить eBPF" : "Включить eBPF"; clicked => { root.enable-ebpf(); } }
                 }
                 if root.conn-note != "": VerticalLayout {
                     vertical-stretch: 1;
@@ -2726,7 +2584,6 @@ export component AppWindow inherits Window {
                     alignment: center;
                     spacing: 12px;
                     Text { text: "Серверов пока нет"; color: Theme.muted; font-size: 15px; horizontal-alignment: center; }
-                    Text { text: "Вставь ссылку на сервер\nили подписку."; color: Theme.dim; horizontal-alignment: center; }
                     HorizontalLayout {
                         alignment: center;
                         Button2 { text: "Добавить сервер"; icon: Icons.plus; primary: true; clicked => { root.open-add(); } }
@@ -2834,7 +2691,7 @@ export component AppWindow inherits Window {
                                             alignment: center;
                                             horizontal-stretch: 1;
                                             Text { text: f.label; color: Theme.text; font-size: 13px; }
-                                            if f.hint != "": Text { text: f.hint; color: Theme.dim; font-size: 11px; }
+                                            if f.value == "1": Text { text: "Небезопасно"; color: Theme.warn; font-size: 11px; }
                                         }
                                         VerticalLayout {
                                             alignment: center;
@@ -2845,11 +2702,10 @@ export component AppWindow inherits Window {
                                         }
                                     }
                                 }
-                                if f.kind == 0 && f.hint != "": Hint { text: f.hint; }
                             }
                         }
                     }
-                    if root.edit-error != "": Hint { text: root.edit-error; bad: true; }
+                    if root.edit-error != "": StatusNote { text: root.edit-error; bad: true; }
                     HorizontalLayout {
                         spacing: 8px;
                         Button2 { text: "Отмена"; horizontal-stretch: 1; clicked => { root.servers-view = 0; } }
@@ -2884,7 +2740,6 @@ export component AppWindow inherits Window {
                             padding-top: 6px;
                             SectionHead {
                                 text: "МАРШРУТ ПО УМОЛЧАНИЮ";
-                                tip: "Куда направлять трафик, если ни одно правило не сработало, пока VPN подключён.";
                             }
                             Segmented {
                                 items: ["Через VPN", "Напрямую"];
@@ -2905,22 +2760,6 @@ export component AppWindow inherits Window {
                             open => { root.open-list(c.index); }
                             toggled(v) => { root.card-enabled(c.index, v); }
                         }
-                        VerticalLayout {
-                            padding-top: 12px;
-                            Card {
-                                IRow {
-                                    first: true;
-                                    last: true;
-                                    clickable: true;
-                                    icon: Icons.lock;
-                                    tint: Theme.vpn;
-                                    title: "Защита приложений";
-                                    subtitle: root.vpn-apps-summary;
-                                    clicked => { root.rules-view = 2; }
-                                    Chevron {}
-                                }
-                            }
-                        }
                         VerticalLayout { padding-top: 16px; padding-bottom: 6px; padding-left: 2px; SectionHead { text: "МАРШРУТИЗАЦИЯ"; } }
                         Card {
                             VerticalLayout {
@@ -2929,7 +2768,6 @@ export component AppWindow inherits Window {
                                     icon: Icons.lan;
                                     tint: Theme.ok;
                                     title: "Локальная сеть напрямую";
-                                    subtitle: "Роутер, NAS и принтеры — мимо VPN";
                                     VerticalLayout { alignment: center; Switch { on: root.lan-bypass; toggled(v) => { root.lan-bypass-toggled(v); } } }
                                 }
                                 IRow {
@@ -2937,8 +2775,6 @@ export component AppWindow inherits Window {
                                     icon: Icons.monitor;
                                     tint: Theme.ok;
                                     title: "Удалённый доступ напрямую";
-                                    subtitle: root.remote-direct ? "RDP — мимо VPN, на любом порту" : "RDP идёт как всё остальное";
-                                    tip: "Программы удалённого рабочего стола идут мимо VPN на любом порту. Другие программы идут напрямую при подключении на порт 3389.";
                                     VerticalLayout { alignment: center; Switch { on: root.remote-direct; toggled(v) => { root.remote-direct-toggled(v); } } }
                                 }
                             }
@@ -2947,83 +2783,6 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-            }
-
-            if root.tab == 2 && root.rules-view == 2: Page {
-                vpn-scroll := ScrollView {
-                    VerticalLayout {
-                        width: vpn-scroll.visible-width;
-                        padding: 16px;
-                        padding-top: 8px;
-                        spacing: 10px;
-                        alignment: start;
-                        Back { text: "Правила"; clicked => { root.rules-view = 0; } }
-                        HorizontalLayout {
-                            spacing: 6px;
-                            alignment: start;
-                            Text { text: "Защита приложений"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                            VerticalLayout {
-                                alignment: center;
-                                InfoDot {
-                                    tip: root.vpn-apps-windows
-                                        ? "При включённом VPN Foxray направляет соединения из списка через туннель, если определил программу."
-                                        : "Правило действует, когда туннель перехватил соединение и определил программу. При выключенном VPN системной блокировки пока нет.";
-                                }
-                            }
-                        }
-                        if root.vpn-apps-windows: Card {
-                            IRow {
-                                first: true;
-                                last: true;
-                                icon: Icons.lock;
-                                tint: Theme.vpn;
-                                title: "Блокировать прямые сокеты";
-                                tip: "Пока Foxray запущен, выбранные приложения без VPN не могут подключаться напрямую. Остальные работают как обычно. После полного выхода фильтр снимается. Системный DNS и соединения других процессов могут идти напрямую.";
-                                VerticalLayout { alignment: center; Switch { on: root.vpn-apps-filter; toggled(v) => { root.vpn-apps-filter-toggled(v); } } }
-                            }
-                        }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Button2 {
-                                text: "Выбрать программу";
-                                icon: Icons.app;
-                                primary: true;
-                                horizontal-stretch: 1;
-                                clicked => { root.vpn-app-pick(); }
-                            }
-                            if !root.vpn-apps-windows: Button2 {
-                                text: "По пути";
-                                clicked => { root.vpn-app-manual = !root.vpn-app-manual; }
-                            }
-                        }
-                        if !root.vpn-apps-windows && root.vpn-app-manual: HorizontalLayout {
-                            spacing: 8px;
-                            Field {
-                                text <=> root.vpn-app-input;
-                                placeholder-text: "Полный путь к программе";
-                                accepted(path) => { root.vpn-app-add(path); }
-                            }
-                            Button2 { text: "Добавить"; clicked => { root.vpn-app-add(root.vpn-app-input); } }
-                        }
-                        if root.vpn-apps-status != "": Hint { text: root.vpn-apps-status; bad: true; }
-                        if root.vpn-app-paths.length == 0: Hint { text: "Список приложений пуст."; }
-                        if root.vpn-app-paths.length > 0: Card {
-                            VerticalLayout {
-                                for path[i] in root.vpn-app-paths: IRow {
-                                    first: i == 0;
-                                    last: i == root.vpn-app-paths.length - 1;
-                                    icon: Icons.lock;
-                                    title: path;
-                                    tip: path;
-                                    VerticalLayout {
-                                        alignment: center;
-                                        IconButton { icon: Icons.close; size: 28px; clicked => { root.vpn-app-remove(i); } }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
 
             // ---------- Правила: один список ----------
@@ -3107,13 +2866,6 @@ export component AppWindow inherits Window {
                                         tint: root.list-action == 3 ? Theme.zap : root.list-action == 2 ? Theme.bad
                                             : root.list-action == 1 ? Theme.ok : Theme.vpn;
                                         title: root.list-enabled ? "Список включён" : "Список выключен";
-                                        tip: !root.list-builtin ? ""
-                                            : root.list-action == 3
-                                                ? "При включённом Zapret эти адреса идут мимо VPN. Готовые наборы поддерживаются. Программы добавляются в другие списки. IP-адреса подхватывают не все стратегии."
-                                                : (root.list-action == 0 ? "Трафик из этого списка идёт через VPN."
-                                                : root.list-action == 1 ? "Трафик из этого списка идёт напрямую."
-                                                : "Соединения из этого списка блокируются.")
-                                                + " Базовый список можно выключить или очистить.";
                                         VerticalLayout {
                                             alignment: center;
                                             Switch {
@@ -3187,8 +2939,8 @@ export component AppWindow inherits Window {
 
                         Group {
                             Section { text: "ЗАПИСИ"; }
-                            if root.entries.length == 0: Hint {
-                                text: root.list-draft ? "Добавь хотя бы одну запись, чтобы сохранить список." : "Список пока пуст.";
+                            if root.entries.length == 0: StatusNote {
+                                text: "Список пока пуст.";
                             }
                             if root.entries.length > 0: VerticalLayout {
                                 spacing: 0px;
@@ -3204,8 +2956,6 @@ export component AppWindow inherits Window {
             }
 
             // ---------- Настройки ----------
-            // Единый стиль: заголовок раздела → карточка → подсказка под карточкой.
-            // В строке — коротко (одна строка), всё длинное и ошибки — в подсказке.
             if root.tab == 3 && root.settings-view == 0: Page {
  ssv := ScrollView {
                 VerticalLayout {
@@ -3227,7 +2977,7 @@ export component AppWindow inherits Window {
                                     icon: Icons.dns;
                                     tint: Theme.vpn;
                                     title: "Свой DNS-сервер";
-                                    subtitle: root.dns-custom ? "AdGuard Home, Pi-hole и т. п." : "сейчас 1.1.1.1 через VPN";
+                                    subtitle: root.dns-custom ? "" : "1.1.1.1 через VPN";
                                     last: !root.dns-custom;
                                     VerticalLayout { alignment: center; Switch { on: root.dns-custom; toggled(v) => { root.dns-custom-toggled(v); } } }
                                 }
@@ -3243,7 +2993,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        if root.dns-custom && root.dns-note != "": Hint { text: root.dns-note; bad: root.dns-note-bad; }
+                        if root.dns-custom && root.dns-note != "": StatusNote { text: root.dns-note; bad: true; }
                     }
 
                     if root.zapret-supported: Group {
@@ -3272,7 +3022,6 @@ export component AppWindow inherits Window {
                                     icon: Icons.power;
                                     tint: Theme.accent;
                                     title: root.autostart-title;
-                                    subtitle: "в свёрнутом виде";
                                     VerticalLayout { alignment: center; Switch { on: root.autostart; toggled(v) => { root.autostart-toggled(v); } } }
                                 }
                                 IRow {
@@ -3280,18 +3029,16 @@ export component AppWindow inherits Window {
                                     icon: Icons.refresh;
                                     tint: Theme.accent;
                                     title: "Подключаться при запуске";
-                                    subtitle: "если сети ещё нет — подождёт её";
                                     VerticalLayout { alignment: center; Switch { on: root.connect-on-start; toggled(v) => { root.connect-on-start-toggled(v); } } }
                                 }
                             }
                         }
-                        if root.settings-message != "": Hint { text: root.settings-message; bad: true; }
+                        if root.settings-message != "": StatusNote { text: root.settings-message; bad: true; }
                     }
 
                     Group {
                         SectionHead {
                             text: "КНОПКА «ЗАКРЫТЬ»";
-                            tip: "В трей — окно прячется, Foxray остаётся в трее у часов.\nВ панель задач — окно сворачивается, иконки в трее нет. Выйти — правой кнопкой по значку в панели задач.\nВыход — Foxray закрывается полностью, VPN отключается.";
                         }
                         Segmented {
                             items: ["В трей", "В панель задач", "Выход"];
@@ -3319,7 +3066,6 @@ export component AppWindow inherits Window {
                                     clickable: true;
                                     icon: Icons.download;
                                     title: "Статистика";
-                                    subtitle: "Сбор, хранение и очистка";
                                     clicked => { root.stat-settings = true; root.stat-read(); }
                                     Chevron { }
                                 }
@@ -3335,7 +3081,6 @@ export component AppWindow inherits Window {
                                     clickable: true;
                                     icon: Icons.folder;
                                     title: "Папка программы";
-                                    subtitle: "серверы, настройки, rules.json";
                                     clicked => { root.open-folder(); }
                                     Chevron { }
                                 }
@@ -3352,7 +3097,6 @@ export component AppWindow inherits Window {
                             tint: Theme.bad;
                             title: "Выйти из Foxray";
                             title-color: Theme.bad;
-                            subtitle: "отключить VPN и закрыть программу";
                             clicked => { root.quit-app(); }
                         }
                     }
@@ -3371,10 +3115,6 @@ export component AppWindow inherits Window {
                     HorizontalLayout {
                         spacing: 6px;
                         Text { text: "Журнал"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                        VerticalLayout {
-                            alignment: center;
-                            InfoDot { tip: "Журнал текущего сеанса. Трафик берётся из снимков открытых соединений sing-box, ошибки — из его сообщений и Foxray. Попытки, заблокированные системой до туннеля, здесь не видны. Время указано в UTC."; }
-                        }
                         Rectangle { horizontal-stretch: 1; }
                         Button2 { text: "Копировать"; clicked => { root.copy-log(); } }
                         Button2 { text: "Очистить"; clicked => { root.clear-log(); } }
@@ -3480,10 +3220,6 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             alignment: start;
                             Text { text: "Обновление"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                            VerticalLayout {
-                                alignment: center;
-                                InfoDot { tip: "Foxray проверяет новые версии на GitHub при запуске. «Обновить» скачивает новую версию, заменяет программу и sing-box и перезапускает Foxray. Серверы, подписки, настройки и правила остаются, VPN на время обновления отключится."; }
-                            }
                         }
                     }
                     // Карточка версии: что стоит, что есть, кнопка.
@@ -3538,7 +3274,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.update-bad: Hint { text: root.update-status; bad: true; }
+                    if root.update-bad: StatusNote { text: root.update-status; bad: true; }
 
                     if root.releases.length > 0: VerticalLayout {
                         padding-top: 6px;
@@ -3591,10 +3327,6 @@ export component AppWindow inherits Window {
                             spacing: 6px;
                             alignment: start;
                             Text { text: "Игры"; font-size: 21px; font-weight: 700; color: Theme.text; vertical-alignment: center; }
-                            VerticalLayout {
-                                alignment: center;
-                                InfoDot { tip: "Для игр, у которых без VPN не отвечают сервера или выкидывает из матча.\n\nИгры из списка идут мимо VPN, а zapret обрабатывает их подключения на игровых портах (Game Filter сборки). Discord и YouTube работают как раньше.\n\nПомогает не всем играм: если сервер заблокирован по адресу, оставь игру через VPN — лучше через Hysteria2, у неё пинг ниже."; }
-                            }
                         }
                     }
 
@@ -3615,7 +3347,7 @@ export component AppWindow inherits Window {
                         padding-top: 4px;
                         Section { text: "ИГРЫ МИМО VPN"; }
                         if root.game-rows.length == 0: Text {
-                            text: "Пока пусто — добавь игру кнопками ниже.";
+                            text: "Список игр пуст.";
                             color: Theme.dim;
                             font-size: 12px;
                         }
@@ -3633,7 +3365,7 @@ export component AppWindow inherits Window {
                         Button2 { text: "Программа"; icon: Icons.app; horizontal-stretch: 1; clicked => { root.games-pick-process(); } }
                         Button2 { text: "Из списка игр"; icon: Icons.layers; horizontal-stretch: 1; clicked => { root.games-open-presets(); } }
                     }
-                    if !root.zapret-enabled: Hint { text: "Zapret выключен — игры из списка идут как всё остальное."; bad: false; }
+                    if !root.zapret-enabled: StatusNote { text: "Zapret выключен — игры из списка идут как всё остальное."; bad: false; }
                 }
             }
             }
@@ -3644,7 +3376,6 @@ export component AppWindow inherits Window {
                     width: zsv.visible-width;
                     padding: 16px;
                     padding-top: 8px;
-                    // Запас снизу: высоту многострочных подсказок Slint считает по одной строке.
                     padding-bottom: 40px;
                     spacing: 12px;
                     alignment: start;
@@ -3705,7 +3436,7 @@ export component AppWindow inherits Window {
                             }
                         }
                     }
-                    if root.zapret-status != "": Hint { text: root.zapret-status; bad: root.zapret-status-bad; }
+                    if root.zapret-status != "": StatusNote { text: root.zapret-status; bad: root.zapret-status-bad; }
 
                     Card {
                         VerticalLayout {
@@ -3737,7 +3468,6 @@ export component AppWindow inherits Window {
                         padding-top: 6px;
                         SectionHead {
                             text: "СТРАТЕГИЯ";
-                            tip: "«Подобрать стратегию»: Foxray по очереди включает каждую стратегию и открывает 7 адресов Discord и YouTube (1–3 минуты).\n\n7/7 · 155 мс — открылось 7 из 7, среднее время ответа.\nЗелёный — открылось всё, жёлтый — часть, красный — ничего.\n\nГолос так не проверить: выбери одну из лучших и зайди в голосовой канал. Не работает голос — бери следующую.";
                         }
                         // Подбор: кнопка или карточка с ходом проверки.
                         if !root.zapret-testing: Rectangle {
@@ -3788,7 +3518,7 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
-                        if !root.zapret-testing && root.zapret-progress != "": Hint { text: root.zapret-progress; }
+                        if !root.zapret-testing && root.zapret-progress != "": StatusNote { text: root.zapret-progress; }
                         VerticalLayout {
                             for z in root.zapret-rows: Rectangle {
                                 height: z.header ? 44px : 46px;
@@ -3869,13 +3599,6 @@ export component AppWindow inherits Window {
                                     }
                                 }
                                 IRow {
-                                    icon: Icons.bolt;
-                                    tint: Theme.zap;
-                                    title: "Direct без VPN";
-                                    subtitle: "Сбор через TUN при работе Zapret";
-                                    VerticalLayout { alignment: center; Switch { on: root.zapret-direct; toggled(v) => { root.zapret-direct-toggled(v); } } }
-                                }
-                                IRow {
                                     icon: Icons.power;
                                     tint: Theme.accent;
                                     title: "Включать при запуске Foxray";
@@ -3887,7 +3610,6 @@ export component AppWindow inherits Window {
                                     clickable: true;
                                     icon: Icons.folder;
                                     title: "Папка zapret";
-                                    subtitle: "списки доменов, стратегии";
                                     clicked => { root.zapret-open-folder(); }
                                     Chevron { }
                                 }
@@ -4013,8 +3735,7 @@ export component AppWindow inherits Window {
                         height: 96px;
                         text <=> root.add-text;
                     }
-                    if root.add-error != "": Hint { text: root.add-error; bad: true; }
-                    if root.add-error == "": Hint { text: "Ссылка vless:// или hy2://, несколько ссылок сразу или подписка https://"; }
+                    if root.add-error != "": StatusNote { text: root.add-error; bad: true; }
                 }
                 HorizontalLayout {
                     spacing: 8px;
@@ -4057,20 +3778,20 @@ export component AppWindow inherits Window {
                     StatToggle { label: "Очищать при выходе"; checked: root.stat-exit; changed(v) => { root.stat-change(4,v ? 1 : 0); } }
                 }
             }
-            Hint { text: "На диске · " + root.stat-size + "   /   Подробная история"; }
+            StatusNote { text: "На диске · " + root.stat-size + "   /   Подробная история"; }
             Segmented {
                 items: ["90 дней", "30 дней", "1 год"];
                 current: root.stat-retention;
                 changed(i) => { root.stat-change(5,i); }
             }
-            Hint { text: "Лимит базы"; }
+            StatusNote { text: "Лимит базы"; }
             Segmented {
                 items: ["50 МБ", "10 МБ", "100 МБ"];
                 current: root.stat-limit;
                 changed(i) => { root.stat-change(6,i); }
             }
-            Hint { text: "При сокращении срока или лимита старые записи удаляются сразу. Суточные итоги хранятся, пока хватает места."; }
-            if root.stat-error != "": Hint { text: root.stat-error; bad: true; }
+            StatusNote { text: "При сокращении срока или лимита старые записи удаляются сразу. Суточные итоги хранятся, пока хватает места."; }
+            if root.stat-error != "": StatusNote { text: root.stat-error; bad: true; }
             Button2 { icon: Icons.trash; text: "Очистить статистику"; clicked => { root.stat-confirm = true; } }
         }
     }
@@ -4102,7 +3823,7 @@ export component AppWindow inherits Window {
                     StatToggle { label: "Внешние IP"; checked: confirm-stats.erase-ip; changed(v) => { confirm-stats.erase-ip = v; } }
                 }
             }
-            Hint { text: "Удаление необратимо. Подключение и счётчики текущей сессии на главной сохранятся. Экспортированные файлы останутся."; }
+            StatusNote { text: "Удаление необратимо. Подключение и счётчики текущей сессии на главной сохранятся. Экспортированные файлы останутся."; }
             HorizontalLayout {
                 spacing: 8px;
                 Button2 { text: "Отмена"; clicked => { root.stat-confirm = false; } }
@@ -4112,25 +3833,6 @@ export component AppWindow inherits Window {
     }
 
 
-    if root.network-details: PickerPanel {
-        show-refresh: true;
-        can-refresh: !root.network-busy && root.state != 1 && !root.restart-guard-active;
-        refresh => { root.check-network(); }
-        title: "Сведения о сети";
-        close => { Tip.text = ""; root.network-details = false; }
-
-        PickerScrollList {
-            spacing: 10px;
-            NetworkDetails {
-                public-ip: root.public-ip;
-                public-ip-flag: root.public-ip-flag;
-                internal-ip: root.internal-ip;
-                connected: root.state == 2;
-                dns-status: root.dns-status;
-                detected-dns: root.detected-dns;
-            }
-        }
-    }
 
     // ================= Выбор готового набора =================
     if root.picking-set: PickerPanel {
@@ -4233,14 +3935,10 @@ export component AppWindow inherits Window {
     }
 
     if root.picking: PickerPanel {
-        title: root.process-picker-paths ? "Выбрать программу" : "Запущенные программы";
+        title: "Запущенные программы";
         icon: Icons.app;
-        search-placeholder: root.process-picker-paths ? "Имя или путь к программе" : "Имя программы";
-        browse-text: !root.process-picker-paths || !root.vpn-apps-file-picker ? ""
-            : root.vpn-apps-windows ? "Выбрать в проводнике" : "Выбрать файл";
-        browse-pending: root.vpn-app-browse-pending;
+        search-placeholder: "Имя программы";
         search(t) => { root.process-filter(t); }
-        browse => { root.vpn-app-browse(); }
         close => { root.close-picker(); }
 
         if root.process-picker-loading || root.processes.length == 0: VerticalLayout {
@@ -4254,42 +3952,11 @@ export component AppWindow inherits Window {
         }
         if !root.process-picker-loading && root.processes.length > 0: PickerScrollList {
             for p in root.processes: PickerOption {
-                title: p.name;
-                subtitle: p.path;
+                title: p;
                 icon: Icons.app;
                 action-icon: Icons.plus;
-                clicked => { root.process-chosen(p.name, p.path); }
+                clicked => { root.process-chosen(p); }
             }
-        }
-    }
-
-    // Подсказки из модальных окон рисуются поверх остальных слоёв.
-    if Tip.text != "": Rectangle {
-        // Tip.x/Tip.y — от угла окна, а эта рамка сдвинута на поля под тень.
-        property <length> pw: root.width - 2 * root.pad;
-        property <length> ph: root.height - 2 * root.pad;
-        property <length> tx: Tip.x - root.pad;
-        property <length> ty: Tip.y - root.pad;
-        property <length> w: min(300px, self.pw - 32px);
-        width: self.w;
-        height: tipt.preferred-height + 20px;
-        x: max(16px, min(self.tx - self.w / 2, self.pw - self.w - 16px));
-        // Не влезает снизу — показываем над значком.
-        y: self.ty + 6px + self.height < self.ph - 8px ? self.ty + 6px : max(8px, self.ty - 24px - self.height);
-        border-radius: 10px;
-        background: #2b313c;
-        border-width: 1px;
-        border-color: #39404d;
-        drop-shadow-blur: 14px;
-        drop-shadow-color: #000a;
-        tipt := Text {
-            x: 12px;
-            y: 10px;
-            width: parent.width - 24px;
-            text: Tip.text;
-            color: Theme.text;
-            font-size: 12px;
-            wrap: word-wrap;
         }
     }
     }

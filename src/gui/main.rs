@@ -6,7 +6,7 @@ mod edit;
 mod jumplist;
 mod single;
 mod conns;
-mod direct;
+mod monitor;
 #[cfg(test)]
 mod connection;
 mod network_info;
@@ -16,7 +16,6 @@ mod traffic;
 mod tray;
 mod upd;
 mod zap;
-mod vpn_apps;
 #[cfg(windows)]
 mod win_frame;
 
@@ -53,23 +52,20 @@ struct App {
     profiles: Vec<Profile>,
     settings: AppSettings,
     runner: Option<Runner>,
-    direct: direct::State,
+    monitor: Option<monitor::Worker>,
     restart_guard: Option<RestartGuard>,
-    vpn_apps: vpn_apps::State,
     network_check: Option<network_info::Check>,
     resolved_server: (String, Vec<std::net::IpAddr>),
     /// Номер текущего запуска — события от старых запусков игнорируем.
     run_id: u64,
     conn_state: i32,
-    /// Строка состояния для трея.
-    status: String,
     connected_at: Option<Instant>,
     last_repaint: Option<Instant>,
     log: Journal,
     rules: Rules,
     list_sel: Option<usize>,
     list_draft: Option<RuleList>,
-    processes: Vec<(String, String)>,
+    processes: Vec<String>,
     process_picker_generation: u64,
     process_filter: String,
     pings: HashMap<u64, Ping>,
@@ -110,10 +106,6 @@ fn with_app<R>(f: impl FnOnce(&mut App) -> R) -> R {
 }
 
 fn main() -> Result<(), slint::PlatformError> {
-    #[cfg(target_os = "linux")]
-    if std::env::args().nth(1).as_deref() == Some("--pick-app-file") {
-        std::process::exit(vpn_apps::file_dialog_main());
-    }
     // Запомнить путь к себе до любых переименований (обновление).
     foxray::update::remember_exe();
     // Linux: помощник zapret с правами root (запускается самим Foxray через pkexec).
@@ -188,6 +180,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let ui = AppWindow::new()?;
+    monitor::setup(&ui);
     ui.on_ring_hit(traffic::ring_hit);
     if !cfg!(windows) {
         ui.set_autostart_title("Запускать при входе в систему".into());
@@ -226,14 +219,12 @@ fn main() -> Result<(), slint::PlatformError> {
             profiles,
             settings,
             runner: None,
-            direct: Default::default(),
+            monitor: None,
             restart_guard: None,
-            vpn_apps: Default::default(),
             network_check: None,
             resolved_server: Default::default(),
             run_id: 0,
             conn_state: 0,
-            status: "Отключено".into(),
             connected_at: None,
             last_repaint: None,
             log,
@@ -331,7 +322,13 @@ fn main() -> Result<(), slint::PlatformError> {
     setup_servers(&ui);
     setup_editor(&ui);
     setup_rules(&ui);
-    vpn_apps::setup(&ui);
+    #[cfg(windows)]
+    if let Err(error) = foxray::app_firewall::remove_legacy_filters() {
+        let message = format!("Не удалось снять старые фильтры Foxray: {error}");
+        ui.set_settings_message(message.clone().into());
+        show_toast(&ui, message.clone());
+        with_app(|app| app.log.system(LogKind::Error, "Фильтры Windows", message));
+    }
     setup_settings(&ui);
     zap::setup(&ui);
     conns::setup(&ui);
@@ -375,7 +372,7 @@ fn main() -> Result<(), slint::PlatformError> {
             auto_ping_home(&ui);
             statistics::tick(&ui);
             zap::tick(&ui);
-            direct::sync(&ui);
+            monitor::tick(&ui);
             if ui.get_tab() == 3 && ui.get_settings_view() == 1 && with_app(|app| app.log.dirty) {
                 refresh_log(&ui);
             }
@@ -461,10 +458,9 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Выход — гасим sing-box и убираем иконку.
     network_info::cancel();
-    direct::stop(&ui);
+    monitor::stop(&ui);
     with_app(|app| app.history.shutdown());
     zap::stop_all();
-    vpn_apps::tunnel_stopped(&ui);
     let runner = with_app(|app| {
         app.tray = None;
         app.runner.take()
@@ -472,7 +468,6 @@ fn main() -> Result<(), slint::PlatformError> {
     if let Some(r) = runner {
         r.stop();
     }
-    vpn_apps::shutdown();
     drop(with_app(|app| app.restart_guard.take()));
     result
 }
@@ -557,14 +552,6 @@ fn close_window(ui: &AppWindow) {
     match action {
         0 if has_tray => {
             let _ = ui.hide();
-            if !with_app(|app| app.settings.tray_hint_shown) {
-                with_app(|app| {
-                    app.settings.tray_hint_shown = true;
-                    let _ = app.store.save_settings(&app.settings);
-                });
-                // Подсказка один раз — что окно не закрылось, а ушло в трей.
-                let _ = tray_notify("Foxray работает в трее. Выйти — правый клик по иконке → «Выход».");
-            }
         }
         2 => {
             let _ = slint::quit_event_loop();
@@ -640,7 +627,7 @@ fn ensure_tray() {
     let have = with_app(|app| app.tray.is_some());
     if want && !have {
         let st = tray_state();
-        match tray::Tray::new(&st.as_ref()) {
+        match tray::Tray::new(&st) {
             Ok(t) => with_app(|app| app.tray = Some(t)),
             Err(e) => with_app(|app| push_log(app, format!("foxray: трей недоступен — {e}"))),
         }
@@ -683,10 +670,6 @@ fn style_window(ui: &AppWindow) -> bool {
         let _ = ui;
         true
     }
-}
-
-fn tray_notify(text: &str) -> Option<()> {
-    with_app(|app| app.tray.as_ref().map(|t| t.set_tooltip_hint(text)))
 }
 
 // =====================================================================
@@ -837,8 +820,6 @@ fn refresh_home(ui: &AppWindow) {
         match selected {
             Some(p) => {
                 ui.set_has_server(true);
-                ui.set_entry_address(p.server.as_str().into());
-                ui.set_cur_name(p.name.clone().into());
                 ui.set_cur_tag(tag_for(&p.name).into());
                 let key = ping_key(p);
                 let ping = match app.pings.get(&key) {
@@ -846,8 +827,6 @@ fn refresh_home(ui: &AppWindow) {
                     Some(Ping::Fail) => "нет ответа".into(),
                     _ => String::new(),
                 };
-                let sep = if ping.is_empty() { "" } else { " · " };
-                ui.set_cur_desc(format!("{}{sep}{ping}", proto_label(p)).into());
                 ui.set_cur_ping(ping.into());
             }
             None => {
@@ -914,13 +893,15 @@ fn summarize(lists: &[&RuleList]) -> String {
 
 /// «Куда идёт трафик» на главной.
 fn refresh_routes(ui: &AppWindow) {
+    refresh_routes_with(ui, &conns::ZapMatch::current());
+}
+fn refresh_routes_with(ui: &AppWindow, zm: &conns::ZapMatch) {
     let zap = zap::home_route();
-    let zm = conns::ZapMatch::current();
     let rows = with_app(|app| {
         // Число и объём открытых соединений у каждого маршрута.
         // Группа: 0 — «всё остальное», 1 — zapret, 2 — списки «напрямую», 3 — списки «через VPN».
         let mut routes = [(0u32, 0u64); 4];
-        let monitoring = ui.get_direct_active();
+        let monitoring = app.monitor.is_some();
         let direct_mode = monitoring || app.rules.final_action == Action::Direct;
         for c in &app.conns.home {
             let (kind, _) = zm.classify(c);
@@ -947,6 +928,7 @@ fn refresh_routes(ui: &AppWindow) {
             if n == 0 {
                 return "нет соединений".into();
             }
+            if monitoring && !app.conns.measured { return conns_text(n); }
             format!("{} · {}", conns_text(n), human_bytes(bytes).replace('.', ","))
         };
         let on = app.conn_state == 1 || app.conn_state == 2;
@@ -1001,7 +983,6 @@ fn reset_speed(ui: &AppWindow) {
     ui.set_traffic_selection(-1);
     traffic::SpeedHistory::default().show(ui, 0, 0);
     traffic::update(ui, 0, 0);
-    ui.set_totals("—".into());
     ui.set_conns("—".into());
 }
 // =====================================================================
@@ -1328,7 +1309,7 @@ fn finish_ping(ui: &AppWindow, key: u64, delay: Option<u32>) {
         app.pings.insert(key, delay.map_or(Ping::Fail, Ping::Ok));
         if app.settings.selected.and_then(|i| app.profiles.get(i)).is_some_and(|p| ping_key(p) == key) {
             app.last_home_ping = Some((key, Instant::now()));
-            app.history.ping(delay);
+            if app.conn_state == 2 { app.history.ping(delay); }
         }
         !app.pings_running.is_empty()
     });
@@ -1499,17 +1480,6 @@ fn refresh_servers(ui: &AppWindow) {
     });
 }
 
-fn proto_label(p: &Profile) -> &'static str {
-    match &p.proto {
-        Proto::Vless(v) => match v.security {
-            Security::Reality { .. } => "VLESS Reality",
-            Security::Tls { .. } => "VLESS TLS",
-            Security::None => "VLESS",
-        },
-        Proto::Hysteria2(_) => "Hysteria2",
-    }
-}
-
 fn short_proto(p: &Profile) -> &'static str {
     match &p.proto {
         Proto::Vless(v) => match v.security {
@@ -1556,22 +1526,11 @@ fn set_conn(ui: &AppWindow, state: i32, detail: Option<String>) {
         )
     });
     update_jumplist(state == 1 || state == 2 || guarded);
-    let (title, mut sub, tray_text) = match state {
-        2 => (
-            "Подключено".to_string(),
-            if lan { "TUN · локальная сеть напрямую" } else { "TUN · весь трафик через туннель" }.to_string(),
-            format!("подключено: {server}"),
-        ),
-        1 => (
-            "Подключение…".into(),
-            detail.clone().unwrap_or_else(|| server.clone()),
-            format!("подключение к {server}"),
-        ),
-        3 => {
-            let d = detail.unwrap_or_default();
-            ("Ошибка".into(), d.clone(), format!("ошибка: {d}"))
-        }
-        _ => ("Отключено".into(), "всё идёт напрямую".into(), "отключено".into()),
+    let (title, mut sub) = match state {
+        2 => ("Подключено", if lan { "TUN · локальная сеть напрямую" } else { "TUN · весь трафик через туннель" }.to_string()),
+        1 => ("Подключение…", detail.unwrap_or(server)),
+        3 => ("Ошибка", detail.unwrap_or_default()),
+        _ => ("Отключено", "всё идёт напрямую".into()),
     };
     if guarded {
         if !sub.is_empty() {
@@ -1590,7 +1549,6 @@ fn set_conn(ui: &AppWindow, state: i32, detail: Option<String>) {
     ui.set_status_sub(sub.clone().into());
     with_app(|app| {
         app.conn_state = state;
-        app.status = tray_text;
         if state == 3 {
             app.log.system(LogKind::Error, "VPN", sub);
         }
@@ -1640,7 +1598,6 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
         let mut settings = Settings {
             lan_bypass: app.settings.lan_bypass,
             remote_direct: app.settings.remote_direct,
-            vpn_only_apps: app.settings.vpn_only_apps.clone(),
             rule_set_dir: Some(app.store.dir.join("rulesets")),
             server_ips: if guarded {
                 // Системный DNS в этот момент тоже заблокирован.
@@ -1693,7 +1650,7 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
             return set_conn(ui, 3, Some(e));
         }
     };
-    direct::stop(ui);
+    monitor::stop(ui);
     network_info::reset(ui);
     if let Some(guard) = guard {
         with_app(|app| {
@@ -1740,8 +1697,7 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
     }
 
     let weak = ui.as_weak();
-    let enforce_startup_timeout = protected_restart || vpn_apps::needs_tunnel_confirmation();
-    let result = Runner::start_confirmed(&singbox, &config_path, api_port, enforce_startup_timeout, move |ev| {
+    let result = Runner::start_confirmed(&singbox, &config_path, api_port, protected_restart, move |ev| {
         on_runner_event(weak.clone(), run_id, ev);
     });
     match result {
@@ -1785,7 +1741,6 @@ fn release_restart_guard(message: &str) -> bool {
 }
 
 fn stop_connection(ui: &AppWindow) {
-    vpn_apps::tunnel_stopped(ui);
     let runner = with_app(|app| {
         app.history.end(false);
         app.run_id += 1; // события старого запуска больше не интересны
@@ -1833,15 +1788,6 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
             _ if !current => {}
             Event::Log(line) if is_log_noise(&line) => {}
             Event::Log(line) => with_app(|app| app.log.singbox(&line)),
-            Event::Started if with_app(|app| app.direct.runner.is_some()) => {
-                with_app(|app| {
-                    app.speeds = Default::default();
-                    app.history.begin("Direct · Zapret".into());
-                    app.conns.api_port = app.direct.port;
-                });
-                ui.set_direct_active(true);
-                refresh_routes(&ui);
-            }
             Event::Started => {
                 with_app(|app| {
                     let name = app.settings.selected.and_then(|i| app.profiles.get(i))
@@ -1849,7 +1795,6 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
                     app.speeds = Default::default();
                     app.history.begin(if name.contains("://") { "VPN".into() } else { name.chars().take(80).collect() });
                 });
-                vpn_apps::tunnel_started(&ui);
                 let was_guarded = release_restart_guard("Туннель запущен, временная блокировка снята");
                 with_app(|app| app.retry = 0);
                 set_conn(&ui, 2, None);
@@ -1865,7 +1810,6 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
             }
             Event::Stats { down_total, up_total, conns, list } => {
                 let zap = conns::ZapMatch::current();
-                ui.set_totals(format!("{} / {}", human_bytes(down_total), human_bytes(up_total)).into());
                 ui.set_conns(conns_text(conns).into());
                 with_app(|app| {
                     app.history.sample(down_total, up_total, &list, &zap);
@@ -1878,13 +1822,9 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
                 });
                 refresh_routes(&ui);
             }
-            Event::Stopped(err) if with_app(|app| app.direct.runner.is_some()) => {
-                direct::failed(&ui, err.unwrap_or_else(|| "ядро остановлено".into()));
-            }
             Event::Stopped(err) => {
                 conns::vpn_stopped();
                 with_app(|app| app.history.end(err.is_some()));
-                vpn_apps::tunnel_stopped(&ui);
                 with_app(|app| app.runner = None);
                 reset_speed(&ui);
                 match err {
@@ -1928,7 +1868,7 @@ fn schedule_retry(ui: &AppWindow, err: String) {
 
 /// Автозапуск: ждём, пока сервер станет доступен (сеть поднялась), но не больше минуты.
 fn wait_network_then_connect(ui: &AppWindow) {
-    direct::stop(ui);
+    monitor::stop(ui);
     let target = with_app(|app| {
         let profile = app.settings.selected.and_then(|i| app.profiles.get(i)).cloned()?;
         app.want_connected = true;
@@ -2121,7 +2061,6 @@ fn refresh_editor(ui: &AppWindow) {
                 key: f.key.into(),
                 label: f.label.into(),
                 value: st.get(f.key).into(),
-                hint: f.hint.into(),
                 kind: f.kind,
                 labels: ModelRc::new(VecModel::from(
                     f.options.iter().map(|o| SharedString::from(o.1)).collect::<Vec<_>>(),
@@ -2716,9 +2655,7 @@ fn setup_rules(ui: &AppWindow) {
 
     // Выбор программы из запущенных.
     let w = ui.as_weak();
-    ui.on_pick_process(move || open_process_picker(&w.unwrap(), false));
-    let w = ui.as_weak();
-    ui.on_vpn_app_pick(move || open_process_picker(&w.unwrap(), true));
+    ui.on_pick_process(move || open_process_picker(&w.unwrap()));
 
     let w = ui.as_weak();
     ui.on_process_filter(move |f| {
@@ -2727,14 +2664,9 @@ fn setup_rules(ui: &AppWindow) {
     });
 
     let w = ui.as_weak();
-    ui.on_process_chosen(move |name, path| {
+    ui.on_process_chosen(move |name| {
         let ui = w.unwrap();
-        vpn_apps::cancel_browse(&ui);
         ui.set_picking(false);
-        if ui.get_process_picker_paths() {
-            vpn_apps::add_application(&ui, &path);
-            return;
-        }
         // Linux: у программ нет .exe — помечаем явно, иначе «python3.12» примется за домен.
         let name = if cfg!(windows) || name.to_ascii_lowercase().ends_with(".exe") {
             name.to_string()
@@ -2752,7 +2684,6 @@ fn setup_rules(ui: &AppWindow) {
     ui.on_close_picker(move || {
         zap::take_pick_game();
         let ui = w.unwrap();
-        vpn_apps::cancel_browse(&ui);
         ui.set_picking(false);
     });
 
@@ -2885,10 +2816,7 @@ fn add_entries(ui: &AppWindow, text: &str) {
     }
 }
 
-fn open_process_picker(ui: &AppWindow, protection: bool) {
-    if protection {
-        zap::take_pick_game();
-    }
+fn open_process_picker(ui: &AppWindow) {
     let generation = with_app(|app| {
         app.process_filter.clear();
         app.processes.clear();
@@ -2896,16 +2824,11 @@ fn open_process_picker(ui: &AppWindow, protection: bool) {
         app.process_picker_generation
     });
     refresh_processes(ui);
-    ui.set_process_picker_paths(protection);
     ui.set_process_picker_loading(true);
     ui.set_picking(true);
     let weak = ui.as_weak();
     std::thread::spawn(move || {
-        let list = if protection {
-            vpn_apps::running_choices()
-        } else {
-            sys::running_processes().into_iter().map(|name| (name, String::new())).collect()
-        };
+        let list = sys::running_processes();
         let _ = slint::invoke_from_event_loop(move || {
             let Some(ui) = weak.upgrade() else { return };
             if !ui.get_picking() || !with_app(|app| generation == app.process_picker_generation) {
@@ -2919,13 +2842,10 @@ fn open_process_picker(ui: &AppWindow, protection: bool) {
 }
 
 fn refresh_processes(ui: &AppWindow) {
-    let items: Vec<ProcessChoice> = with_app(|app| {
-        app.processes
-            .iter()
-            .filter(|(name, path)| app.process_filter.is_empty()
-                || name.to_lowercase().contains(&app.process_filter)
-                || path.to_lowercase().contains(&app.process_filter))
-            .map(|(name, path)| ProcessChoice { name: name.as_str().into(), path: path.as_str().into() })
+    let items: Vec<SharedString> = with_app(|app| {
+        app.processes.iter()
+            .filter(|name| app.process_filter.is_empty() || name.to_lowercase().contains(&app.process_filter))
+            .map(|name| name.as_str().into())
             .collect()
     });
     ui.set_processes(ModelRc::new(VecModel::from(items)));
@@ -2951,21 +2871,12 @@ fn refresh_settings(ui: &AppWindow) {
 /// Подпись под адресом своего DNS: куда пойдут запросы или что не так с адресом.
 fn refresh_dns_note(ui: &AppWindow) {
     let (on, addr) = with_app(|app| (app.settings.custom_dns, app.settings.dns_address.clone()));
-    let (note, bad) = if !on {
-        (String::new(), false)
-    } else if addr.trim().is_empty() {
-        ("Впиши IP-адрес, например 192.168.1.10. Пока пусто — работает 1.1.1.1.".to_string(), false)
+    let error = if on && !addr.trim().is_empty() {
+        foxray::config::parse_dns(&addr).err()
     } else {
-        match foxray::config::parse_dns(&addr) {
-            Ok((ip, _)) if foxray::config::is_local_ip(ip) => {
-                ("Домашний DNS: запросы идут к нему напрямую, мимо VPN. Он же резолвит домашние домены.".into(), false)
-            }
-            Ok(_) => ("Внешний DNS: запросы идут к нему через VPN.".into(), false),
-            Err(e) => (format!("{e}. Пока работает 1.1.1.1."), true),
-        }
+        None
     };
-    ui.set_dns_note(note.into());
-    ui.set_dns_note_bad(bad);
+    ui.set_dns_note(error.map(|e| format!("{e}. Пока работает 1.1.1.1.")).unwrap_or_default().into());
 }
 
 /// Применить изменение DNS: переподключиться через 1.5 с, если подключены.
@@ -3157,31 +3068,9 @@ fn open_path(path: &Path, edit: bool) {
 // Трей
 // =====================================================================
 
-/// Снимок данных для меню трея (владеющий — чтобы не держать заимствование App).
-struct TrayData {
-    conn_state: i32,
-    status: String,
-    servers: Vec<String>,
-    selected: Option<usize>,
-    autostart: bool,
-}
-
-impl TrayData {
-    fn as_ref(&self) -> tray::TrayState<'_> {
-        tray::TrayState {
-            conn_state: self.conn_state,
-            status: &self.status,
-            servers: self.servers.clone(),
-            selected: self.selected,
-            autostart: self.autostart,
-        }
-    }
-}
-
-fn tray_state() -> TrayData {
-    with_app(|app| TrayData {
+fn tray_state() -> tray::TrayState {
+    with_app(|app| tray::TrayState {
         conn_state: app.conn_state,
-        status: app.status.clone(),
         servers: app.profiles.iter().map(|p| p.name.clone()).collect(),
         selected: app.settings.selected,
         autostart: app.autostart,
@@ -3192,7 +3081,7 @@ fn refresh_tray() {
     let data = tray_state();
     with_app(|app| {
         if let Some(t) = &app.tray {
-            t.update(&data.as_ref());
+            t.update(&data);
         }
     });
 }

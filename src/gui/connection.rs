@@ -21,9 +21,6 @@ fn vpn_card_actions_are_independent() {
     super::reset_speed(&ui);
     ui.set_has_server(true);
     ui.set_cur_tag("MSK".into());
-    ui.set_cur_name("MSK".into());
-    ui.set_cur_desc("VLESS Reality".into());
-    ui.set_entry_address("198.51.100.1".into());
     ui.set_state(2);
     ui.set_status_title("Подключено".into());
     ui.set_uptime("01:24:36".into());
@@ -80,32 +77,18 @@ fn vpn_card_actions_are_independent() {
     assert!(toggled.get());
     assert_eq!(ui.get_home_view(), 0);
     click(318., 117.);
-    assert_eq!(ui.get_tab(), 0);
-    assert_eq!(ui.get_home_view(), 2);
-    click(45., 45.);
-    assert_eq!(ui.get_home_view(), 0);
+    assert_eq!(ui.get_tab(), 1);
+    ui.set_tab(0);
     click(155., 117.);
-    assert_eq!(ui.get_home_view(), 2);
-    click(349., 85.);
-    assert!(checked.get());
-    click(45., 45.);
     assert_eq!(ui.get_home_view(), 0);
-    ui.set_detected_dns(ModelRc::default());
-    ui.set_dns_status("Проверка…".into());
-    click(140., 117.);
-    assert_eq!(ui.get_home_view(), 2);
-    click(46., 45.);
-    assert_eq!(ui.get_home_view(), 0);
+    assert_eq!(ui.get_tab(), 0);
     ui.set_state(0);
     ui.set_status_title("Отключено".into());
     ui.set_has_server(false);
     click(310., 117.);
-    assert_eq!(ui.get_tab(), 0);
-    assert_eq!(ui.get_home_view(), 2);
-    click(47., 45.);
-    click(142., 728.);
     assert_eq!(ui.get_tab(), 1);
     ui.set_tab(0);
+    ui.set_public_ip_flag(super::network_info::country_flag("DE").unwrap());
     ui.set_state(2);
     ui.set_has_server(true);
     ui.set_status_title("Подключено".into());
@@ -141,27 +124,27 @@ fn vpn_card_actions_are_independent() {
     let route = Rc::new(Cell::new(None));
     let selected = route.clone();
     ui.on_route_clicked(move |target| selected.set(Some(target)));
-    click(115., 191.);
+    click(115., 233.);
     assert_eq!(route.get(), None);
-    click(116., 237.);
+    click(116., 279.);
     assert_eq!(route.get(), Some(1));
-    click(113., 477.);
+    click(125., 481.);
     assert_eq!(ui.get_traffic_selection(), 0);
-    click(61., 440.);
+    click(64., 438.);
     assert_eq!(ui.get_traffic_selection(), 1);
-    click(75., 477.);
+    click(80., 481.);
     assert_eq!(ui.get_traffic_selection(), -1);
-    click(114., 477.);
-    click(114., 477.);
+    click(126., 481.);
+    click(126., 481.);
     assert_eq!(ui.get_traffic_selection(), -1);
     speeds.show(&ui, 0, 0);
-    click(81., 546.);
+    click(81., 555.);
     assert!(ui.get_show_bits());
     super::traffic::SpeedHistory::default().show(&ui, 1_249_987_500, 125_000_000);
-    click(186., 546.);
+    click(186., 555.);
     assert!(!ui.get_show_bits());
     speeds.show(&ui, 14_889_779, 1_468_006);
-    click(304., 546.);
+    click(304., 555.);
     assert_eq!(ui.get_home_view(), 3);
     let report = super::stats_db::Report {
         down: 735_000_000,
@@ -200,7 +183,7 @@ fn vpn_card_actions_are_independent() {
     assert_eq!(cleared.get(), Some((0, 62)));
     click(48., 45.);
     assert_eq!(ui.get_home_view(), 0);
-    click(59., 327.);
+    click(59., 189.);
     assert_eq!(ui.get_home_view(), 0);
     ui.set_zapret_supported(true);
     ui.set_zapret_enabled(true);
@@ -211,17 +194,62 @@ fn vpn_card_actions_are_independent() {
     let opened = Rc::new(Cell::new(false));
     let signal = opened.clone();
     ui.on_open_conns(move || signal.set(true));
-    click(58., 417.);
+    click(58., 279.);
     assert!(!opened.get());
     assert_eq!(ui.get_home_view(), 0);
-    click(286., 417.);
+    click(286., 279.);
     assert!(opened.get());
     ui.set_zapret_supported(false);
     checked.set(false);
     click(130., 384.);
-    click(297., 139.);
+    assert_eq!(ui.get_home_view(), 2);
+    click(350., 85.);
     assert!(checked.get());
-    click(180., 350.);
+    click(45., 45.);
     assert_eq!(ui.get_home_view(), 0);
+    ui.set_state(0);
+    ui.set_status_title("Отключено".into());
+    ui.set_zapret_enabled(false);
+    ui.set_conns("12 соединений".into());
+    opened.set(false);
+    click(286., 189.);
+    assert!(opened.get(), "system connections without VPN or Zapret");
+    ui.set_home_view(1);
+    ui.set_conn_system(true);
+    ui.set_conn_rows(ModelRc::new(VecModel::from(vec![
+        super::ConnRow { header: true, host: "BROWSER.EXE · 1".into(), ..Default::default() },
+        super::ConnRow {
+            host: "example.com".into(), sub: "TCP:443 · 5 с".into(),
+            route: "напрямую".into(), kind: 2, first: true, last: true,
+            ..Default::default()
+        },
+    ])));
+    ui.set_monitor_source("IP Helper · общий трафик (ETW 5)".into());
+    click(150., 600.); // создать страницу и запустить анимацию
+    click(151., 600.); // снимок после анимации
+    ui.set_monitor_source(Default::default());
+    click(152., 600.); // штатный сбор Windows без строки источника
+    ui.set_home_view(0);
+    ui.set_rule_cards(ModelRc::new(VecModel::from(
+        ["Через VPN", "Напрямую", "Блок", "Через zapret"]
+            .into_iter()
+            .enumerate()
+            .map(|(i, name)| super::RuleCard {
+                name: name.into(),
+                action: i as i32,
+                index: i as i32,
+                builtin: true,
+                enabled: true,
+                last: i == 3,
+                summary: "пусто".into(),
+            })
+            .collect::<Vec<_>>(),
+    )));
+    ui.set_tab(2);
+    click(12., 600.);
+    click(13., 600.);
+    ui.set_tab(3);
+    click(14., 600.);
+    click(15., 600.);
     ui.hide().unwrap();
 }

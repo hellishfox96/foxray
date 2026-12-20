@@ -4,42 +4,25 @@ use foxray::{build_config, Rules, Settings};
 const REALITY: &str = "vless://3f1c2a9e-1111-4c2b-9d3e-abcdefabcdef@203.0.113.10:443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=SbVKOEMjK0sIlbwg4akyBg5mL5KZwwB-ed4eEE7YnRc&sid=6ba85179e30d4fc2&type=tcp#%D0%9C%D0%BE%D0%B9%20%D1%81%D0%B5%D1%80%D0%B2%D0%B5%D1%80";
 
 #[test]
-fn vpn_only_apps_precede_direct_routes_without_overriding_explicit_blocks() {
+fn direct_default_keeps_explicit_blocks_and_standard_dns() {
     let profile = parse(REALITY).unwrap();
     let mut rules = Rules::default();
     rules.final_action = foxray::rules::Action::Direct;
     let block = rules.lists.iter_mut().find(|l| l.action == foxray::rules::Action::Block).unwrap();
     block.entries.push("blocked.example".into());
-    let path = if cfg!(windows) { r"C:\Apps (x64)\Test.exe" } else { "/opt/test/bin/test" };
     let settings = Settings {
-        vpn_only_apps: vec![path.into()],
         custom_dns: Some("192.168.1.10".into()),
         ..Default::default()
     };
     let (cfg, errors) = build_config(&profile, &settings, &rules);
     assert!(errors.is_empty());
     let routes = cfg["route"]["rules"].as_array().unwrap();
-    let matcher = if cfg!(windows) {
-        assert_eq!(routes[3]["process_path_regex"][0], r"(?i)^C:\\Apps \(x64\)\\Test\.exe$");
-        "process_path_regex"
-    } else {
-        assert_eq!(routes[3]["process_path"][0], path);
-        "process_path"
-    };
-    assert_eq!(routes[2]["action"], "reject");
-    assert_eq!(routes[2]["rules"][0][matcher], routes[3][matcher]);
-    assert_eq!(routes[3]["outbound"], "proxy");
-    assert_eq!(routes[4]["outbound"], "direct");
     assert_eq!(cfg["route"]["final"], "direct");
-    let dns = &cfg["dns"]["rules"];
-    assert_eq!(dns[0]["rcode"], "NXDOMAIN");
-    assert_eq!(dns[1]["server"], "dns-vpn-only");
-    assert_eq!(dns[1][matcher], routes[3][matcher]);
-    assert!(cfg["dns"]["servers"].as_array().unwrap().iter().any(|server| {
-        server["tag"] == "dns-vpn-only" && server["detour"] == "proxy"
-    }));
+    assert!(routes.iter().any(|rule| rule["action"] == "reject"));
+    assert!(cfg["dns"]["rules"].as_array().unwrap().iter().any(|rule| rule["rcode"] == "NXDOMAIN"));
+    assert_eq!(cfg["dns"]["servers"].as_array().unwrap().len(), 2);
     if let Some(singbox) = std::env::var_os("SINGBOX_CONFIG_CHECK") {
-        let fixture = std::env::temp_dir().join(format!("foxray-vpn-only-{}.json", std::process::id()));
+        let fixture = std::env::temp_dir().join(format!("foxray-rules-{}.json", std::process::id()));
         std::fs::write(&fixture, serde_json::to_vec(&cfg).unwrap()).unwrap();
         let result = std::process::Command::new(singbox).arg("check").arg("-c").arg(&fixture).output();
         std::fs::remove_file(fixture).unwrap();
