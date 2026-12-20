@@ -33,6 +33,7 @@ pub fn singbox_path(dir: &Path) -> Option<PathBuf> {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
+    pub statistics: StatisticsSettings,
     pub lan_bypass: bool,
     /// Удалённый рабочий стол (RDP) мимо VPN.
     pub remote_direct: bool,
@@ -52,6 +53,7 @@ pub struct AppSettings {
     pub dns_address: String,
     /// Zapret включён (только Windows).
     pub zapret_enabled: bool,
+    pub zapret_direct: bool,
     /// Стратегия zapret — имя .bat без расширения: «general (ALT3)».
     pub zapret_strategy: String,
     /// Требуется первый успешный подбор после установки сборки из Foxray.
@@ -93,9 +95,21 @@ impl Favorite {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StatisticsSettings {
+    pub disabled: bool,
+    pub apps: bool,
+    pub ip: bool,
+    pub no_ping: bool,
+    pub erase_on_exit: bool,
+    pub retention: usize,
+    pub limit: usize,
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
-        Self { lan_bypass: true, remote_direct: true, vpn_only_apps: Vec::new(), vpn_only_wfp: false, selected: None, connect_on_start: false, subscriptions: Vec::new(), tray_hint_shown: false, close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_strategy: "general".into(), zapret_needs_strategy: false, zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
+        Self { statistics: StatisticsSettings::default(), lan_bypass: true, remote_direct: true, vpn_only_apps: Vec::new(), vpn_only_wfp: false, selected: None, connect_on_start: false, subscriptions: Vec::new(), tray_hint_shown: false, close_action: 0, custom_dns: false, dns_address: String::new(), zapret_enabled: false, zapret_direct: false, zapret_strategy: "general".into(), zapret_needs_strategy: false, zapret_results: Default::default(), zapret_autostart: true, hwid: String::new(), favorites: Vec::new(), zapret_games_on: false, zapret_games: Vec::new() }
     }
 }
 

@@ -1,6 +1,6 @@
 //! Страница «Соединения»: что сейчас открыто через Foxray и куда оно пошло.
 //! Данные — из Clash API sing-box (/connections), раз в секунду, в фоновом потоке.
-//! VPN выключен — из системы (foxray::sysconns): программа, адрес и порт, без доменов и трафика.
+//! Без ядра — из системы (foxray::sysconns): программа, адрес и порт, без доменов и трафика.
 
 use super::*;
 use foxray::runner::{self, Conn};
@@ -19,7 +19,7 @@ thread_local! {
 pub(super) struct ConnState {
     /// Флаг работы опроса (страница открыта).
     watch: Option<Arc<AtomicBool>>,
-    /// Порт Clash API текущего подключения (0 — VPN не подключён).
+    /// Порт Clash API текущего подключения (0 — системный сбор).
     pub(super) api_port: u16,
     last: Option<Vec<Conn>>,
     search: String,
@@ -132,7 +132,8 @@ impl ZapMatch {
             return false;
         }
         let h = c.host.to_ascii_lowercase();
-        self.full.iter().any(|d| *d == h)
+        h.parse::<IpAddr>().is_ok_and(|ip| self.cidrs.iter().any(|n| in_cidr(ip, *n)))
+            || self.full.iter().any(|d| *d == h)
             || self.suffix.iter().any(|d| h == *d || h.ends_with(&format!(".{d}")))
             || (!c.process.is_empty() && self.procs.iter().any(|p| p.eq_ignore_ascii_case(&c.process)))
     }
@@ -168,19 +169,19 @@ fn open(ui: &AppWindow) {
     let w = ui.as_weak();
     std::thread::spawn(move || {
         while flag.load(Ordering::SeqCst) {
-            let port = {
+            let (port, generation) = {
                 let (tx, rx) = std::sync::mpsc::channel();
                 let _ = slint::invoke_from_event_loop(move || {
-                    let _ = tx.send(with_app(|app| app.conns.api_port));
+                    let _ = tx.send(with_app(|app| (app.conns.api_port, app.run_id)));
                 });
-                rx.recv_timeout(Duration::from_secs(2)).unwrap_or(0)
+                match rx.recv_timeout(Duration::from_secs(2)) { Ok(v) => v, Err(_) => continue }
             };
             let list = if port != 0 { runner::connections(port) } else { None };
             let sys = if port == 0 { Some(sysconns::list()) } else { None };
             let w2 = w.clone();
             let f2 = flag.clone();
             let _ = slint::invoke_from_event_loop(move || {
-                if !f2.load(Ordering::SeqCst) {
+                if !f2.load(Ordering::SeqCst) || with_app(|app| (app.conns.api_port, app.run_id) != (port, generation)) {
                     return;
                 }
                 with_app(|app| {
@@ -219,6 +220,9 @@ fn close(ui: &AppWindow) {
 pub(super) fn vpn_stopped() {
     with_app(|app| {
         app.conns.api_port = 0;
+        app.conns.last = None;
+        app.conns.sys = None;
+        app.conns.sys_seen.clear();
         app.conns.home.clear();
     });
 }
@@ -238,7 +242,7 @@ fn render(ui: &AppWindow) {
         let st = &app.conns;
         let Some(list) = st.last.as_ref() else {
             let note = if st.api_port == 0 {
-                "VPN не подключён — соединения видны, пока он включён."
+                "Загружаю системные соединения…"
             } else {
                 "Загружаю…"
             };

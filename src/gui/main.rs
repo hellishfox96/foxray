@@ -6,7 +6,13 @@ mod edit;
 mod jumplist;
 mod single;
 mod conns;
+mod direct;
+#[cfg(test)]
+mod connection;
 mod network_info;
+mod stats_db;
+mod statistics;
+mod traffic;
 mod tray;
 mod upd;
 mod zap;
@@ -18,20 +24,19 @@ use foxray::link::{Profile, Proto, Security};
 use foxray::journal::{self, Journal, Kind as LogKind};
 use foxray::restart_guard::RestartGuard;
 use foxray::rules::{describe, parse_entry, Action, Entry, RuleList};
-use foxray::runner::{human_bytes, human_speed, Event, Runner};
+use foxray::runner::{human_bytes, Event, Runner};
 use foxray::store::{self, AppSettings, Store};
 use foxray::subs::{self, Subscription};
 use foxray::{build_config, geo, net, parse_many, server_probe, sys, Rules, Settings};
 use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 slint::include_modules!();
 
-const HIST_LEN: usize = 40;
 
 #[derive(Clone)]
 enum Ping {
@@ -42,10 +47,13 @@ enum Ping {
 
 /// Состояние приложения живёт в потоке интерфейса.
 struct App {
+    history: statistics::History,
+    speeds: traffic::SpeedHistory,
     store: Store,
     profiles: Vec<Profile>,
     settings: AppSettings,
     runner: Option<Runner>,
+    direct: direct::State,
     restart_guard: Option<RestartGuard>,
     vpn_apps: vpn_apps::State,
     network_check: Option<network_info::Check>,
@@ -57,8 +65,6 @@ struct App {
     status: String,
     connected_at: Option<Instant>,
     last_repaint: Option<Instant>,
-    down_hist: VecDeque<u64>,
-    up_hist: VecDeque<u64>,
     log: Journal,
     rules: Rules,
     list_sel: Option<usize>,
@@ -182,6 +188,7 @@ fn main() -> Result<(), slint::PlatformError> {
     }
 
     let ui = AppWindow::new()?;
+    ui.on_ring_hit(traffic::ring_hit);
     if !cfg!(windows) {
         ui.set_autostart_title("Запускать при входе в систему".into());
     }
@@ -213,10 +220,13 @@ fn main() -> Result<(), slint::PlatformError> {
 
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
+            history: statistics::History::new(settings.statistics),
+            speeds: Default::default(),
             store,
             profiles,
             settings,
             runner: None,
+            direct: Default::default(),
             restart_guard: None,
             vpn_apps: Default::default(),
             network_check: None,
@@ -226,8 +236,6 @@ fn main() -> Result<(), slint::PlatformError> {
             status: "Отключено".into(),
             connected_at: None,
             last_repaint: None,
-            down_hist: VecDeque::new(),
-            up_hist: VecDeque::new(),
             log,
             rules,
             list_sel: None,
@@ -319,6 +327,7 @@ fn main() -> Result<(), slint::PlatformError> {
 
     setup_window(&ui);
     setup_home(&ui);
+    statistics::setup(&ui);
     setup_servers(&ui);
     setup_editor(&ui);
     setup_rules(&ui);
@@ -364,7 +373,9 @@ fn main() -> Result<(), slint::PlatformError> {
                 }
             }
             auto_ping_home(&ui);
+            statistics::tick(&ui);
             zap::tick(&ui);
+            direct::sync(&ui);
             if ui.get_tab() == 3 && ui.get_settings_view() == 1 && with_app(|app| app.log.dirty) {
                 refresh_log(&ui);
             }
@@ -450,6 +461,8 @@ fn main() -> Result<(), slint::PlatformError> {
 
     // Выход — гасим sing-box и убираем иконку.
     network_info::cancel();
+    direct::stop(&ui);
+    with_app(|app| app.history.shutdown());
     zap::stop_all();
     vpn_apps::tunnel_stopped(&ui);
     let runner = with_app(|app| {
@@ -728,11 +741,7 @@ fn setup_home(ui: &AppWindow) {
     ui.on_route_clicked(move |target| {
         let ui = w.unwrap();
         match target {
-            0 => {
-                let direct = with_app(|app| app.rules.final_action != Action::Direct);
-                ui.invoke_set_mode(if direct { 1 } else { 0 });
-                show_toast(&ui, if direct { "Остальное — напрямую" } else { "Остальное — через VPN" });
-            }
+            0 => (), // На главной маршрут по умолчанию только отображается.
             // Строка zapret — сразу список «Через zapret» в правилах («назад» вернёт на главную).
             1 => {
                 let i = with_app(|app| {
@@ -824,9 +833,11 @@ mod tag_tests {
 fn refresh_home(ui: &AppWindow) {
     with_app(|app| {
         ui.set_final_action(if app.rules.final_action == Action::Direct { 1 } else { 0 });
-        match app.settings.selected.and_then(|i| app.profiles.get(i)) {
+        let selected = app.settings.selected.and_then(|i| app.profiles.get(i));
+        match selected {
             Some(p) => {
                 ui.set_has_server(true);
+                ui.set_entry_address(p.server.as_str().into());
                 ui.set_cur_name(p.name.clone().into());
                 ui.set_cur_tag(tag_for(&p.name).into());
                 let key = ping_key(p);
@@ -906,16 +917,16 @@ fn refresh_routes(ui: &AppWindow) {
     let zap = zap::home_route();
     let zm = conns::ZapMatch::current();
     let rows = with_app(|app| {
-        // Сколько соединений и трафика у каждого маршрута (по открытым сейчас соединениям).
+        // Число и объём открытых соединений у каждого маршрута.
         // Группа: 0 — «всё остальное», 1 — zapret, 2 — списки «напрямую», 3 — списки «через VPN».
-        let mut stat = [(0u32, 0u64); 4];
-        let direct_mode = app.rules.final_action == Action::Direct;
+        let mut routes = [(0u32, 0u64); 4];
+        let monitoring = ui.get_direct_active();
+        let direct_mode = monitoring || app.rules.final_action == Action::Direct;
         for c in &app.conns.home {
             let (kind, _) = zm.classify(c);
-            let bytes = c.down + c.up;
             let g = if kind == 1 {
                 1
-            } else if c.rule == "final" || c.rule.is_empty() && ((kind == 0) != direct_mode) {
+            } else if monitoring || c.rule == "final" || c.rule.is_empty() && ((kind == 0) != direct_mode) {
                 0
             } else if kind == 2 {
                 2
@@ -924,19 +935,19 @@ fn refresh_routes(ui: &AppWindow) {
             } else {
                 continue;
             };
-            stat[g].0 += 1;
-            stat[g].1 += bytes;
+            routes[g].0 += 1;
+            routes[g].1 += c.down + c.up;
         }
         let have_stats = !app.conns.home.is_empty();
         let info = |g: usize| -> String {
             if !have_stats {
                 return String::new();
             }
-            let (n, b) = stat[g];
+            let (n, bytes) = routes[g];
             if n == 0 {
                 return "нет соединений".into();
             }
-            format!("{} · {}", conns_text(n), human_bytes(b))
+            format!("{} · {}", conns_text(n), human_bytes(bytes).replace('.', ","))
         };
         let on = app.conn_state == 1 || app.conn_state == 2;
         let all_vpn = app.rules.final_action != Action::Direct;
@@ -955,19 +966,20 @@ fn refresh_routes(ui: &AppWindow) {
             target,
         };
         let mut rows = Vec::new();
-        // Маршрут по умолчанию: нажатие меняет режим.
+        // Изменение режима доступно на вкладке «Правила».
         rows.push(match (on, all_vpn) {
             (true, true) => row("Маршрут по умолчанию".into(), &info(0), "VPN", 0, 0),
             (true, false) => row("Маршрут по умолчанию".into(), &info(0), "напрямую", 2, 0),
+            (false, _) if monitoring => row("Маршрут по умолчанию".into(), &info(0), "напрямую", 2, 0),
             (false, true) => row("Маршрут по умолчанию".into(), "", "напрямую", 4, 0),
             (false, false) => row("Маршрут по умолчанию".into(), "", "напрямую", 2, 0),
         });
         if let Some((title, sub, running)) = zap {
-            let sub = if sub.is_empty() && on { info(1) } else { sub };
+            let sub = if sub.is_empty() && (on || monitoring) { info(1) } else { sub };
             rows.push(row(title, &sub, "zapret", if running { 1 } else { 4 }, 1));
         }
         let direct = active(Action::Direct);
-        if !direct.is_empty() {
+        if !monitoring && !direct.is_empty() {
             rows.push(row(summarize(&direct), &if on { info(2) } else { String::new() }, "напрямую", 2, 2));
         }
         if !all_vpn {
@@ -985,69 +997,13 @@ fn refresh_routes(ui: &AppWindow) {
     ui.set_routes(ModelRc::new(VecModel::from(rows)));
 }
 
-fn split_speed(s: String) -> (SharedString, SharedString) {
-    match s.rsplit_once(' ') {
-        Some((n, u)) => (n.into(), u.into()),
-        None => (s.into(), "".into()),
-    }
-}
-
-/// Мини-график: последние HIST_LEN значений → путь в координатах 100×28.
-fn sparkline(hist: &VecDeque<u64>) -> SharedString {
-    if hist.len() < 2 {
-        return "M0 27 L100 27".into();
-    }
-    let max = hist.iter().copied().max().unwrap_or(0).max(20 * 1024) as f32;
-    let step = 100.0 / (HIST_LEN - 1) as f32;
-    let start = HIST_LEN - hist.len();
-    let mut s = String::new();
-    for (i, v) in hist.iter().enumerate() {
-        let x = (start + i) as f32 * step;
-        let y = 27.0 - (*v as f32 / max) * 23.0;
-        s += &format!("{}{x:.1} {y:.1} ", if i == 0 { "M" } else { "L" });
-    }
-    s.into()
-}
-
 fn reset_speed(ui: &AppWindow) {
-    with_app(|app| {
-        app.down_hist.clear();
-        app.up_hist.clear();
-    });
-    ui.set_down_num("0".into());
-    ui.set_down_unit("Б/с".into());
-    ui.set_up_num("0".into());
-    ui.set_up_unit("Б/с".into());
-    ui.set_down_path("M0 27 L100 27".into());
-    ui.set_up_path("M0 27 L100 27".into());
+    ui.set_traffic_selection(-1);
+    traffic::SpeedHistory::default().show(ui, 0, 0);
+    traffic::update(ui, 0, 0);
     ui.set_totals("—".into());
     ui.set_conns("—".into());
-    ui.set_down_total("".into());
-    ui.set_up_total("".into());
 }
-
-fn on_traffic(ui: &AppWindow, up: u64, down: u64) {
-    let (dp, upath) = with_app(|app| {
-        app.down_hist.push_back(down);
-        app.up_hist.push_back(up);
-        while app.down_hist.len() > HIST_LEN {
-            app.down_hist.pop_front();
-        }
-        while app.up_hist.len() > HIST_LEN {
-            app.up_hist.pop_front();
-        }
-        (sparkline(&app.down_hist), sparkline(&app.up_hist))
-    });
-    let (n, u) = split_speed(human_speed(down));
-    ui.set_down_num(n);
-    ui.set_down_unit(u);
-    let (n, u) = split_speed(human_speed(up));
-    ui.set_up_num(n);
-    ui.set_up_unit(u);
-    ui.set_down_path(dp);
-    ui.set_up_path(upath);
-}
-
 // =====================================================================
 // Серверы
 // =====================================================================
@@ -1372,6 +1328,7 @@ fn finish_ping(ui: &AppWindow, key: u64, delay: Option<u32>) {
         app.pings.insert(key, delay.map_or(Ping::Fail, Ping::Ok));
         if app.settings.selected.and_then(|i| app.profiles.get(i)).is_some_and(|p| ping_key(p) == key) {
             app.last_home_ping = Some((key, Instant::now()));
+            app.history.ping(delay);
         }
         !app.pings_running.is_empty()
     });
@@ -1736,6 +1693,7 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
             return set_conn(ui, 3, Some(e));
         }
     };
+    direct::stop(ui);
     network_info::reset(ui);
     if let Some(guard) = guard {
         with_app(|app| {
@@ -1829,6 +1787,7 @@ fn release_restart_guard(message: &str) -> bool {
 fn stop_connection(ui: &AppWindow) {
     vpn_apps::tunnel_stopped(ui);
     let runner = with_app(|app| {
+        app.history.end(false);
         app.run_id += 1; // события старого запуска больше не интересны
         app.apply_timer.stop();
         app.retry_timer.stop();
@@ -1858,17 +1817,9 @@ fn update_jumplist(connected: bool) {
     }
     #[cfg(windows)]
     {
-        let dir = with_app(|app| app.store.dir.clone());
         std::thread::spawn(move || {
             let Ok(exe) = std::env::current_exe() else { return };
-            let exe = exe.to_string_lossy().to_string();
-            let icons = jumplist::icon_dir(&dir);
-            let icon = |n: &str| icons.join(n).to_string_lossy().to_string();
-            let toggle = if connected { "Отключить VPN" } else { "Подключить VPN" };
-            let _ = jumplist::set_tasks(
-                &exe,
-                &[(toggle, "--toggle", icon("power.ico")), ("Выйти из Foxray", "--quit", icon("quit.ico"))],
-            );
+            let _ = jumplist::set_tasks(&exe, connected);
         });
     }
 }
@@ -1882,7 +1833,22 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
             _ if !current => {}
             Event::Log(line) if is_log_noise(&line) => {}
             Event::Log(line) => with_app(|app| app.log.singbox(&line)),
+            Event::Started if with_app(|app| app.direct.runner.is_some()) => {
+                with_app(|app| {
+                    app.speeds = Default::default();
+                    app.history.begin("Direct · Zapret".into());
+                    app.conns.api_port = app.direct.port;
+                });
+                ui.set_direct_active(true);
+                refresh_routes(&ui);
+            }
             Event::Started => {
+                with_app(|app| {
+                    let name = app.settings.selected.and_then(|i| app.profiles.get(i))
+                        .map(|p| p.name.as_str()).unwrap_or("VPN");
+                    app.speeds = Default::default();
+                    app.history.begin(if name.contains("://") { "VPN".into() } else { name.chars().take(80).collect() });
+                });
                 vpn_apps::tunnel_started(&ui);
                 let was_guarded = release_restart_guard("Туннель запущен, временная блокировка снята");
                 with_app(|app| app.retry = 0);
@@ -1891,23 +1857,33 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
                     show_toast(&ui, "Правила применены");
                 }
             }
-            Event::Traffic { up, down } => on_traffic(&ui, up, down),
+            Event::Traffic { up, down } => {
+                with_app(|app| {
+                    app.history.peak(down, up);
+                    app.speeds.show(&ui, down, up);
+                });
+            }
             Event::Stats { down_total, up_total, conns, list } => {
                 let zap = conns::ZapMatch::current();
                 ui.set_totals(format!("{} / {}", human_bytes(down_total), human_bytes(up_total)).into());
-                ui.set_down_total(human_bytes(down_total).into());
-                ui.set_up_total(human_bytes(up_total).into());
                 ui.set_conns(conns_text(conns).into());
                 with_app(|app| {
+                    app.history.sample(down_total, up_total, &list, &zap);
                     app.log.snapshot(&list, |conn| {
                         let (_, route) = zap.classify(conn);
                         if route == "?" { "Маршрут неизвестен".into() } else { format!("Маршрут · {route}") }
                     });
+                    traffic::update(&ui, down_total, up_total);
                     app.conns.home = list;
                 });
                 refresh_routes(&ui);
             }
+            Event::Stopped(err) if with_app(|app| app.direct.runner.is_some()) => {
+                direct::failed(&ui, err.unwrap_or_else(|| "ядро остановлено".into()));
+            }
             Event::Stopped(err) => {
+                conns::vpn_stopped();
+                with_app(|app| app.history.end(err.is_some()));
                 vpn_apps::tunnel_stopped(&ui);
                 with_app(|app| app.runner = None);
                 reset_speed(&ui);
@@ -1952,6 +1928,7 @@ fn schedule_retry(ui: &AppWindow, err: String) {
 
 /// Автозапуск: ждём, пока сервер станет доступен (сеть поднялась), но не больше минуты.
 fn wait_network_then_connect(ui: &AppWindow) {
+    direct::stop(ui);
     let target = with_app(|app| {
         let profile = app.settings.selected.and_then(|i| app.profiles.get(i)).cloned()?;
         app.want_connected = true;

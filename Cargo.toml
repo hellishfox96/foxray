@@ -1,6 +1,6 @@
 [package]
 name = "foxray"
-version = "0.6.10"
+version = "0.6.11"
 edition = "2021"
 description = "Свой VPN-клиент поверх sing-box (VLESS+Reality, Hysteria2, TUN)"
 # Отсюда Foxray берёт обновления (выпуски на GitHub).
@@ -30,6 +30,8 @@ getrandom = "0.4"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 base64 = "0.22"
 image = { version = "0.25", default-features = false, features = ["png"] }
+rusqlite = { version = "0.37", features = ["bundled"] }
+chrono = "0.4.45"
 
 [build-dependencies]
 winresource = "0.1"

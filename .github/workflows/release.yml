@@ -16,7 +16,7 @@ permissions:
   contents: write
 
 env:
-  SINGBOX: "1.12.12"
+  SINGBOX: "1.14.10"
 
 jobs:
   windows:

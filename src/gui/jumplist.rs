@@ -9,27 +9,11 @@ use windows::Win32::UI::Shell::Common::{IObjectArray, IObjectCollection};
 use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
 use windows::Win32::UI::Shell::{DestinationList, EnumerableObjectCollection, ICustomDestinationList, IShellLinkW, ShellLink};
 
-/// Векторные значки пунктов (нарисованы из SVG в ui/jump, в .ico 16–48 px).
-const ICONS: [(&str, &[u8]); 2] = [
-    ("power.ico", include_bytes!("../../ui/jump/power.ico")),
-    ("quit.ico", include_bytes!("../../ui/jump/quit.ico")),
-];
-
-/// Положить значки в папку программы (Windows берёт значок пункта из файла).
-pub fn icon_dir(app_dir: &std::path::Path) -> std::path::PathBuf {
-    let dir = app_dir.join("icons");
-    let _ = std::fs::create_dir_all(&dir);
-    for (name, bytes) in ICONS {
-        let path = dir.join(name);
-        if std::fs::read(&path).map_or(true, |old| old != bytes) {
-            let _ = std::fs::write(&path, bytes);
-        }
-    }
-    dir
-}
-
-/// tasks: (подпись, аргументы командной строки, путь к .ico)
-pub fn set_tasks(exe: &str, tasks: &[(&str, &str, String)]) -> windows::core::Result<()> {
+pub fn set_tasks(exe: &std::path::Path, connected: bool) -> windows::core::Result<()> {
+    let exe = HSTRING::from(exe);
+    let toggle = if connected { "Отключить VPN" } else { "Подключить VPN" };
+    // Отрицательный индекс указывает на ID ресурса в EXE (см. build.rs).
+    let tasks = [(toggle, "--toggle", -101), ("Выйти из Foxray", "--quit", -102)];
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let list: ICustomDestinationList = CoCreateInstance(&DestinationList, None, CLSCTX_INPROC_SERVER)?;
@@ -38,11 +22,11 @@ pub fn set_tasks(exe: &str, tasks: &[(&str, &str, String)]) -> windows::core::Re
         let coll: IObjectCollection = CoCreateInstance(&EnumerableObjectCollection, None, CLSCTX_INPROC_SERVER)?;
         for (title, args, icon) in tasks {
             let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
-            link.SetPath(&HSTRING::from(exe))?;
-            link.SetArguments(&HSTRING::from(*args))?;
-            link.SetIconLocation(&HSTRING::from(icon.as_str()), 0)?;
+            link.SetPath(&exe)?;
+            link.SetArguments(&HSTRING::from(args))?;
+            link.SetIconLocation(&exe, icon)?;
             let store: IPropertyStore = link.cast()?;
-            store.SetValue(&PKEY_Title, &PROPVARIANT::from(*title))?;
+            store.SetValue(&PKEY_Title, &PROPVARIANT::from(title))?;
             store.Commit()?;
             coll.AddObject(&link)?;
         }

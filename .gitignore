@@ -12,6 +12,7 @@ profiles.json
 settings.json
 rules.json
 config.json
+direct.json
 links.txt
 sing-box.pid
 
@@ -34,3 +35,6 @@ sing-box.exe
 Thumbs.db
 .DS_Store
 .dns-rule-ok
+vpn-routes.json
+statistics.db*
+statistics-*.csv

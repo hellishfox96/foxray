@@ -17,6 +17,33 @@ const CHECKING: &str = "Проверяем…";
 const UNAVAILABLE: &str = "Сервис недоступен или вернул ошибку";
 const PUBLIC_IP_TIMEOUT: Duration = Duration::from_secs(10);
 const DNS_TIMEOUT: Duration = Duration::from_secs(4);
+const MAX_ATTEMPTS: u8 = 10;
+const RETRY_DELAY: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Attempt {
+    number: u8,
+    ip: bool,
+    dns: bool,
+}
+
+impl Attempt {
+    const FIRST: Self = Self {
+        number: 1,
+        ip: true,
+        dns: true,
+    };
+
+    fn retry(self, ip_failed: bool, dns_failed: bool) -> Option<Self> {
+        let ip = self.ip && ip_failed;
+        let dns = self.dns && dns_failed;
+        (self.number < MAX_ATTEMPTS && (ip || dns)).then_some(Self {
+            number: self.number + 1,
+            ip,
+            dns,
+        })
+    }
+}
 
 fn ipleak_agent(timeout: Duration) -> ureq::Agent {
     ureq::AgentBuilder::new()
@@ -74,14 +101,27 @@ pub(super) fn start(ui: &AppWindow) {
     if ui.get_network_busy() || ui.get_state() == 1 || ui.get_restart_guard_active() {
         return;
     }
-    refresh_internal_ip(ui);
+    // Ручное обновление отменяет в том числе отложенную попытку.
+    cancel();
     let check = Check::default();
     with_app(|app| app.network_check = Some(check.clone()));
+    run_attempt(ui, check, Attempt::FIRST);
+}
+
+fn run_attempt(ui: &AppWindow, check: Check, attempt: Attempt) {
+    if check.load(Ordering::Relaxed) || ui.get_state() == 1 || ui.get_restart_guard_active() {
+        return;
+    }
+    refresh_internal_ip(ui);
     ui.set_network_busy(true);
-    ui.set_public_ip(CHECKING.into());
-    ui.set_public_ip_flag(Image::default());
-    ui.set_dns_status(CHECKING.into());
-    ui.set_detected_dns(ModelRc::default());
+    if attempt.ip {
+        ui.set_public_ip(CHECKING.into());
+        ui.set_public_ip_flag(Image::default());
+    }
+    if attempt.dns {
+        ui.set_dns_status(CHECKING.into());
+        ui.set_detected_dns(ModelRc::default());
+    }
     let connection = if ui.get_state() == 2 {
         "с VPN"
     } else {
@@ -94,36 +134,57 @@ pub(super) fn start(ui: &AppWindow) {
             return;
         }
 
-        std::thread::scope(|scope| {
+        let next = std::thread::scope(|scope| {
             // Медленный ответ о внешнем IP не должен задерживать обнаружение DNS.
             let public_weak = weak.clone();
             let public_check = check.clone();
-            scope.spawn(move || check_public_ip(&public_weak, public_check, connection));
-            let agent = ipleak_agent(DNS_TIMEOUT);
-            if let Some(addresses) = check_dns(&agent, &check, &weak, connection) {
-                lookup_dns_locations(&agent, &check, &weak, &addresses);
-            }
+            let ip = attempt.ip.then(|| {
+                scope.spawn(move || check_public_ip(&public_weak, public_check, connection))
+            });
+            let dns_failed = attempt.dns && {
+                let agent = ipleak_agent(DNS_TIMEOUT);
+                let addresses = check_dns(&agent, &check, &weak, connection);
+                if let Some(addresses) = &addresses {
+                    lookup_dns_locations(&agent, &check, &weak, addresses);
+                }
+                addresses.is_none()
+            };
+            attempt.retry(
+                ip.is_some_and(|job| !job.join().unwrap_or(false)),
+                dns_failed,
+            )
         });
         let _ = weak.upgrade_in_event_loop(move |ui| {
             if !check.load(Ordering::Relaxed) {
-                with_app(|app| app.network_check = None);
                 ui.set_network_busy(false);
+                if let Some(next) = next {
+                    let weak = ui.as_weak();
+                    slint::Timer::single_shot(RETRY_DELAY, move || {
+                        if let Some(ui) = weak.upgrade() {
+                            run_attempt(&ui, check, next);
+                        }
+                    });
+                } else {
+                    with_app(|app| app.network_check = None);
+                }
             }
         });
     });
 }
 
-fn check_public_ip(weak: &Weak<AppWindow>, check: Check, connection: &'static str) {
+fn check_public_ip(weak: &Weak<AppWindow>, check: Check, connection: &'static str) -> bool {
     if check.load(Ordering::Relaxed) {
-        return;
+        return false;
     }
     let public = get_json::<PublicIp>(&ipleak_agent(PUBLIC_IP_TIMEOUT), "https://ipleak.net/json/");
+    let success = public.is_ok();
     let _ = weak.upgrade_in_event_loop(move |ui| {
         if check.load(Ordering::Relaxed) {
             return;
         }
         match public {
             Ok(public) => {
+                with_app(|app| app.history.ip(public.ip.to_string()));
                 ui.set_public_ip(public.ip.to_string().into());
                 ui.set_public_ip_flag(
                     public
@@ -139,6 +200,7 @@ fn check_public_ip(weak: &Weak<AppWindow>, check: Check, connection: &'static st
             }
         }
     });
+    success
 }
 
 fn check_dns(
@@ -388,6 +450,23 @@ fn collect_dns(response: &Value, addresses: &mut BTreeSet<IpAddr>) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn retry_only_failed_checks_and_stop_after_ten_attempts() {
+        let first = super::Attempt::FIRST;
+        assert_eq!(super::RETRY_DELAY.as_secs(), 60);
+        assert!(first.retry(false, false).is_none());
+        let ip = first.retry(true, false).unwrap();
+        assert!(ip.ip && !ip.dns);
+        assert!(ip.retry(false, true).is_none());
+        let dns = first.retry(false, true).unwrap();
+        assert!(!dns.ip && dns.dns);
+        let mut current = first;
+        for n in 2..=10 {
+            current = current.retry(true, true).unwrap();
+            assert_eq!(current.number, n);
+        }
+        assert!(current.retry(true, true).is_none());
+    }
     use super::*;
     use serde_json::json;
 

@@ -136,28 +136,35 @@ impl Probes {
     }
 
     pub fn check(&self) -> u8 {
+        self.check_timed().0
+    }
+
+    /// Time from TCP connect start to HTTP headers, only after validating the body.
+    pub fn check_timed(&self) -> (u8, Vec<io::Result<Duration>>) {
         std::thread::scope(|scope| {
             let results: Vec<_> = self
                 .urls
                 .iter()
                 .map(|(url, addr)| {
-                    scope.spawn(move || addr.is_some_and(|addr| self.get(url, addr).is_ok()))
+                    scope.spawn(move || match addr {
+                        Some(addr) => self.get(url, *addr),
+                        None => Err(io::Error::other("DNS не вернул IPv4")),
+                    })
                 })
                 .collect();
-            results
-                .into_iter()
-                .enumerate()
-                .fold(0, |mask, (index, result)| {
-                    if result.join().unwrap_or(false) {
-                        mask | (1 << index)
-                    } else {
-                        mask
-                    }
-                })
+            let mut mask = 0;
+            let timings = results.into_iter().enumerate().map(|(i, handle)| {
+                let result = handle.join().unwrap_or_else(|_| Err(io::Error::other("ошибка потока проверки")));
+                if result.is_ok() {
+                    mask |= 1 << i;
+                }
+                result
+            }).collect();
+            (mask, timings)
         })
     }
 
-    fn get(&self, url: &url::Url, addr: SocketAddrV4) -> io::Result<()> {
+    fn get(&self, url: &url::Url, addr: SocketAddrV4) -> io::Result<Duration> {
         let source = physical_source(self.iface, *addr.ip())?;
         let socket = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP))?;
         let index = self.iface.to_be();
@@ -180,7 +187,9 @@ impl Probes {
             .ok_or_else(|| {
                 io::Error::new(io::ErrorKind::AddrInUse, "нет свободного порта проверки")
             })?;
-        let deadline = Instant::now() + TIMEOUT;
+        let started = Instant::now();
+        let deadline = started + TIMEOUT;
+        let mut headers = Duration::ZERO;
         socket.connect_timeout(&addr.into(), TIMEOUT)?;
         socket.set_read_timeout(Some(TIMEOUT))?;
         socket.set_write_timeout(Some(TIMEOUT))?;
@@ -206,7 +215,7 @@ impl Probes {
             let n = stream.read(&mut buffer)?;
             if n == 0 {
                 return if body_start.is_some() && length.is_none() && !chunked {
-                    Ok(())
+                    Ok(headers)
                 } else {
                     Err(io::ErrorKind::UnexpectedEof.into())
                 };
@@ -227,8 +236,9 @@ impl Probes {
                     .and_then(|line| line.split_ascii_whitespace().nth(1))
                     .and_then(|code| code.parse().ok())
                     .ok_or(io::ErrorKind::InvalidData)?;
+                headers = started.elapsed();
                 if code == 204 || code == 304 {
-                    return Ok(());
+                    return Ok(headers);
                 }
                 for (name, value) in lines.filter_map(|line| line.split_once(':')) {
                     if name.eq_ignore_ascii_case("content-length") {
@@ -244,7 +254,7 @@ impl Probes {
                 || (chunked && (body == b"0\r\n\r\n" || body.ends_with(b"\r\n0\r\n\r\n")))
                 || (!chunked && length.is_some_and(|length| body.len() >= length))
             {
-                return Ok(());
+                return Ok(headers);
             }
         }
     }

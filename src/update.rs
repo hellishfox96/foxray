@@ -200,7 +200,11 @@ pub fn release_notes(body: &str) -> Vec<String> {
 fn wanted(exe: &Path) -> Vec<(&'static str, PathBuf)> {
     let dir = exe.parent().unwrap_or(Path::new("."));
     if cfg!(windows) {
-        vec![("Foxray.exe", exe.to_path_buf()), ("sing-box.exe", dir.join("sing-box.exe"))]
+        vec![
+            ("Foxray.exe", exe.to_path_buf()),
+            ("sing-box.exe", dir.join("sing-box.exe")),
+            ("libcronet.dll", dir.join("libcronet.dll")),
+        ]
     } else {
         vec![("foxray", exe.to_path_buf()), ("sing-box", dir.join("sing-box"))]
     }
@@ -368,16 +372,23 @@ mod tests {
             z.write_all(b"new-foxray").unwrap();
             z.start_file(n2, o).unwrap();
             z.write_all(b"new-singbox").unwrap();
+            if cfg!(windows) {
+                z.start_file("Foxray/libcronet.dll", o).unwrap();
+                z.write_all(b"new-cronet").unwrap();
+            }
             z.start_file("Foxray/readme.txt", o).unwrap();
             z.write_all(b"x").unwrap();
             z.finish().unwrap();
         }
         let files = extract(&buf, &wanted(&exe)).unwrap();
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), if cfg!(windows) { 3 } else { 2 });
         for (dst, bytes) in files {
             replace(&dst, &bytes).unwrap();
         }
         assert_eq!(std::fs::read(&exe).unwrap(), b"new-foxray");
+        if cfg!(windows) {
+            assert_eq!(std::fs::read(dir.join("libcronet.dll")).unwrap(), b"new-cronet");
+        }
         assert_eq!(std::fs::read(old_path(&exe)).unwrap(), b"old");
         let _ = std::fs::remove_dir_all(&dir);
     }

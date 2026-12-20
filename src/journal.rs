@@ -70,6 +70,10 @@ impl Journal {
         self.record(kind, source, &message, "", "", "");
     }
 
+    pub fn system_with_details(&mut self, kind: Kind, source: &str, title: &str, details: &str) {
+        self.record(kind, source, title, "", "", details);
+    }
+
     pub fn singbox(&mut self, raw: &str) {
         let (kind, id, message) = singbox_line(raw);
         if let Some(id) = id {
