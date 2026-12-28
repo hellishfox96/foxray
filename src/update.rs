@@ -199,7 +199,7 @@ pub fn release_notes(body: &str) -> Vec<String> {
 /// Какие файлы берём из архива: (имя в архиве, куда положить рядом с Foxray).
 fn wanted(exe: &Path) -> Vec<(&'static str, PathBuf)> {
     let dir = exe.parent().unwrap_or(Path::new("."));
-    if cfg!(windows) {
+    let mut files=if cfg!(windows) {
         vec![
             ("Foxray.exe", exe.to_path_buf()),
             ("sing-box.exe", dir.join("sing-box.exe")),
@@ -207,7 +207,11 @@ fn wanted(exe: &Path) -> Vec<(&'static str, PathBuf)> {
         ]
     } else {
         vec![("foxray", exe.to_path_buf()), ("sing-box", dir.join("sing-box"))]
-    }
+    };
+    let xr=dir.join("xray-core");
+    files.push((if cfg!(windows) {"xray-core/xray.exe"} else {"xray-core/xray"},xr.join(crate::xray::EXE)));
+    files.extend([("xray-core/LICENSE",xr.join("LICENSE")),("xray-core/geoip.dat",xr.join("geoip.dat")),("xray-core/geosite.dat",xr.join("geosite.dat"))]);
+    files
 }
 
 /// Скачать выпуск и разложить новые файлы. После этого Foxray нужно перезапустить.
@@ -234,8 +238,9 @@ pub fn install(rel: &Release) -> Result<(), String> {
 fn extract(data: &[u8], wanted: &[(&str, PathBuf)]) -> Result<Vec<(PathBuf, Vec<u8>)>, String> {
     let mut out = Vec::new();
     let pick = |name: &str| -> Option<PathBuf> {
-        let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
-        wanted.iter().find(|(n, _)| *n == base).map(|(_, p)| p.clone())
+        let normalized=name.replace('\\',"/");
+        let base=normalized.rsplit('/').next().unwrap_or(&normalized);
+        wanted.iter().find(|(n,_)|if n.contains('/') {normalized==*n || normalized.ends_with(&format!("/{n}"))}else{*n==base}).map(|(_,p)|p.clone())
     };
     if data.starts_with(b"PK") {
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data)).map_err(|e| format!("архив повреждён: {e}"))?;
@@ -273,6 +278,7 @@ fn extract(data: &[u8], wanted: &[(&str, PathBuf)]) -> Result<Vec<(PathBuf, Vec<
 
 /// Заменить файл, даже если он сейчас запущен: старый → *.old, новый — на его место.
 fn replace(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(parent)=dst.parent(){std::fs::create_dir_all(parent).map_err(|e|e.to_string())?;}
     let new = dst.with_extension("new");
     std::fs::write(&new, bytes).map_err(|e| format!("{}: {e}", new.display()))?;
     #[cfg(unix)]

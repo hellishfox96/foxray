@@ -4,6 +4,8 @@ pub mod link;
 pub mod rules;
 pub mod runner;
 pub mod server_probe;
+pub mod diagnostics;
+pub mod xray;
 pub mod restart_guard;
 pub mod store;
 pub mod subs;

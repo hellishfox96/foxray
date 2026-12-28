@@ -28,6 +28,8 @@ pub enum Event {
 }
 
 pub struct Runner {
+    xray: Option<crate::xray::Session>,
+    xray_failed_reported: bool,
     child: Arc<Mutex<Child>>,
     stopping: Arc<AtomicBool>,
     /// Linux: файл с PID sing-box — чтобы после падения Foxray найти и закрыть «осиротевший» sing-box.
@@ -196,11 +198,26 @@ impl Runner {
         }
 
         Ok(Self {
+            xray: None,
+            xray_failed_reported: false,
             child,
             stopping,
             #[cfg(unix)]
             pid_file,
         })
+    }
+
+    pub fn with_xray(mut self, sidecar: Option<crate::xray::Session>) -> Self {
+        self.xray=sidecar;
+        self
+    }
+
+    /// Report a terminated transport once. Do not remove the TUN or bypass it.
+    pub fn xray_failed(&mut self)->bool {
+        if self.xray_failed_reported {return false;}
+        let failed=self.xray.as_mut().is_some_and(|x|!x.alive());
+        if failed {self.xray_failed_reported=true;}
+        failed
     }
 
     pub fn stop(&self) {

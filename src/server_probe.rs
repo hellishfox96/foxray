@@ -27,6 +27,40 @@ pub fn batch(
     profiles: &[Profile],
     report: impl Fn(usize, Option<u32>) + Sync,
 ) -> Result<(), String> {
+    let mut errors=Vec::new();
+    for xray in [false, true] {
+        let selected: Vec<_> = profiles.iter().enumerate().filter(|(_,p)| crate::xray::enabled(p)==xray).collect();
+        if selected.is_empty() {continue;}
+        let group: Vec<_> = selected.iter().map(|(_,p)| (*p).clone()).collect();
+        let result=with_proxies(singbox, &group, |proxy_ports, secret| {
+        for (batch, ports) in proxy_ports.chunks(CONCURRENT_TESTS).enumerate() {
+            std::thread::scope(|scope| {
+                for (offset, &port) in ports.iter().enumerate() {
+                    let report = &report;
+                    let index = batch * CONCURRENT_TESTS + offset;
+                    let original_index=selected[index].0;
+                    scope.spawn(move || report(original_index, real_ping(port, secret)));
+                }
+            });
+        }
+        });
+        if let Err(e)=result {errors.push(e);for (index,_) in selected {report(index,None);} }
+    }
+    if errors.is_empty(){Ok(())}else{Err(errors.join("; "))}
+}
+
+/// Shared lifetime-managed, authenticated loopback probes. No system routes.
+pub(crate) fn with_proxies<R>(
+    singbox: &Path,
+    profiles: &[Profile],
+    run: impl FnOnce(&[u16], &str) -> R,
+) -> Result<R, String> {
+    if profiles.iter().any(crate::xray::enabled) {
+        if !profiles.iter().all(crate::xray::enabled) {return Err("Mixed probe backends".into());}
+        let exe=singbox.parent().and_then(crate::xray::path).ok_or("Не найдено ядро Xray")?;
+        let session=crate::xray::start(&exe,profiles)?;
+        return Ok(run(&session.ports,&session.secret));
+    }
     let listeners = (0..=profiles.len())
         .map(|_| TcpListener::bind(("127.0.0.1", 0)))
         .collect::<io::Result<Vec<_>>>()
@@ -140,16 +174,7 @@ pub fn batch(
         std::thread::sleep(Duration::from_millis(50));
     }
 
-    for (batch, ports) in proxy_ports.chunks(CONCURRENT_TESTS).enumerate() {
-        std::thread::scope(|scope| {
-            for (offset, &port) in ports.iter().enumerate() {
-                let (secret, report) = (&secret, &report);
-                let index = batch * CONCURRENT_TESTS + offset;
-                scope.spawn(move || report(index, real_ping(port, secret)));
-            }
-        });
-    }
-    Ok(())
+    Ok(run(proxy_ports, &secret))
 }
 
 fn real_ping(port: u16, secret: &str) -> Option<u32> {
@@ -184,7 +209,7 @@ fn agent() -> ureq::Agent {
 }
 
 #[cfg(target_os = "linux")]
-fn stop_with_parent(cmd: &mut Command) {
+pub(crate) fn stop_with_parent(cmd: &mut Command) {
     use std::os::unix::process::CommandExt;
     let parent = std::process::id() as i32;
     unsafe {

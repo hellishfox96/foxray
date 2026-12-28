@@ -2,6 +2,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod edit;
+mod diagnostics;
 #[cfg(windows)]
 mod jumplist;
 mod single;
@@ -14,6 +15,8 @@ mod stats_db;
 mod statistics;
 mod traffic;
 mod tray;
+#[cfg(target_os = "linux")]
+mod linux_setup;
 mod upd;
 mod zap;
 #[cfg(windows)]
@@ -27,7 +30,7 @@ use foxray::runner::{human_bytes, Event, Runner};
 use foxray::store::{self, AppSettings, Store};
 use foxray::subs::{self, Subscription};
 use foxray::{build_config, geo, net, parse_many, server_probe, sys, Rules, Settings};
-use slint::{CloseRequestResponse, ComponentHandle, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
+use slint::{CloseRequestResponse, ComponentHandle, Model, ModelRc, SharedString, Timer, TimerMode, VecModel, Weak};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -320,6 +323,7 @@ fn main() -> Result<(), slint::PlatformError> {
     setup_home(&ui);
     statistics::setup(&ui);
     setup_servers(&ui);
+    diagnostics::setup(&ui);
     setup_editor(&ui);
     setup_rules(&ui);
     #[cfg(windows)]
@@ -332,6 +336,8 @@ fn main() -> Result<(), slint::PlatformError> {
     setup_settings(&ui);
     zap::setup(&ui);
     conns::setup(&ui);
+    #[cfg(target_os = "linux")]
+    linux_setup::setup(&ui);
     upd::setup(&ui);
 
     // Закрытие окна (Alt+F4) — так же, как наша кнопка «Закрыть».
@@ -1043,13 +1049,31 @@ fn setup_servers(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_copy_link(move |i| {
         let ui = w.unwrap();
-        let link = with_app(|app| app.profiles.get(i as usize).map(|p| p.to_link()));
+        let link = with_app(|app| app.profiles.get(i as usize).map(|p| {
+            if let Some(raw)= &p.xray_outbound { serde_json::to_string_pretty(&serde_json::json!({"outbounds":[raw]})).unwrap_or_default() } else {p.to_link()}
+        }));
         if let Some(link) = link {
             match arboard::Clipboard::new().and_then(|mut c| c.set_text(link)) {
-                Ok(()) => show_toast(&ui, "Ссылка скопирована"),
+                Ok(()) => show_toast(&ui, "Скопировано"),
                 Err(e) => show_toast(&ui, format!("Буфер обмена недоступен: {e}")),
             }
         }
+    });
+
+    let w = ui.as_weak();
+    ui.on_toggle_xray(move |i| {
+        let ui=w.unwrap();
+        let result=with_app(|app| -> Result<(),String> {
+            if app.runner.is_some() || app.want_connected || app.restart_guard.is_some() {return Err("Сначала отключите VPN".into());}
+            let p=app.profiles.get(i as usize).ok_or("Сервер не найден")?;
+            if p.xray_outbound.is_some() {return Err("Нативный профиль требует Xray".into());}
+            let mut list=app.profiles.clone();
+            list[i as usize].prefer_xray=!p.prefer_xray;
+            if list[i as usize].prefer_xray {foxray::xray::outbound(&list[i as usize])?;}
+            app.store.save_profiles(&list).map_err(|_|"Не удалось сохранить ядро".to_string())?;
+            app.profiles=list; Ok(())
+        });
+        match result {Ok(())=>{refresh_servers(&ui);refresh_home(&ui);show_toast(&ui,"Ядро профиля изменено");}, Err(e)=>show_toast(&ui,e)}
     });
 
     let w = ui.as_weak();
@@ -1255,6 +1279,8 @@ fn auto_ping_home(ui: &AppWindow) {
 fn ping_key(p: &Profile) -> u64 {
     let mut hash = DefaultHasher::new();
     foxray::config::outbound(p).to_string().hash(&mut hash);
+    p.prefer_xray.hash(&mut hash);
+    p.xray_outbound.as_ref().map(|x|x.to_string()).hash(&mut hash);
     hash.finish()
 }
 
@@ -1263,6 +1289,7 @@ fn ping_all(ui: &AppWindow) {
 }
 
 fn probe_servers(ui: &AppWindow, requested: Vec<Profile>) {
+    if diagnostics::busy() { return; }
     let (singbox, keys, profiles) = with_app(|app| {
         let mut keys = Vec::new();
         let mut profiles = Vec::new();
@@ -1296,7 +1323,7 @@ fn probe_servers(ui: &AppWindow, requested: Vec<Profile>) {
             let _ = weak.upgrade_in_event_loop(move |ui| {
                 with_app(|app| app.log.system(LogKind::Warning, "Серверы", error));
                 for key in keys {
-                    finish_ping(&ui, key, None);
+                    if with_app(|app|app.pings_running.contains(&key)) {finish_ping(&ui, key, None);}
                 }
             });
         }
@@ -1462,7 +1489,10 @@ fn refresh_servers(ui: &AppWindow) {
                     kind: 1,
                     title: name.into(),
                     code: code.into(),
-                    sub: format!("{} · {}", short_proto(p), p.server).into(),
+                    sub: format!("{} · {}{}", short_proto(p), p.server, if foxray::xray::enabled(p) {" · Xray"} else {""}).into(),
+                    xray: foxray::xray::enabled(p),
+                    native_xray: p.xray_outbound.is_some(),
+                    can_xray: matches!(&p.proto, Proto::Vless(v) if !matches!(&v.security, Security::None)) && p.xray_outbound.is_none(),
                     badge: short_proto(p).into(),
                     ping: ping.into(),
                     ping_state,
@@ -1476,11 +1506,78 @@ fn refresh_servers(ui: &AppWindow) {
             }
         }
         ui.set_no_servers(app.profiles.is_empty() && app.settings.subscriptions.is_empty());
-        ui.set_rows(ModelRc::new(VecModel::from(rows)));
+        // Do not recreate Slint's ServerRow instances after each asynchronous ping.
+        // Destroying the hovered row resets its TouchArea and closes its popup.
+        if !patch_server_rows(&ui.get_rows(), &rows) {
+            ui.set_rows(ModelRc::new(VecModel::from(rows)));
+        }
     });
 }
 
+/// Preserve row instances during ping-only updates, including duplicate favorite rows.
+fn patch_server_rows(model: &ModelRc<Row>, rows: &[Row]) -> bool {
+    let Some(model) = model.as_any().downcast_ref::<VecModel<Row>>() else { return false };
+    if model.row_count() != rows.len() { return false; }
+    // First check the whole shape; do not partly mutate the old list if it changed.
+    for (i, row) in rows.iter().enumerate() {
+        let Some(mut old) = model.row_data(i) else { return false };
+        old.ping = row.ping.clone();
+        old.ping_state = row.ping_state;
+        // A group's "updated X minutes ago" label may also change during a ping.
+        if row.kind == 0 && old.kind == 0 { old.sub = row.sub.clone(); }
+        if old != *row { return false; }
+    }
+    for (i, row) in rows.iter().enumerate() {
+        if model.row_data(i).as_ref() != Some(row) {
+            model.set_row_data(i, row.clone());
+        }
+    }
+    true
+}
+
+#[cfg(test)]
+mod server_row_tests {
+    use super::*;
+
+    fn server(index: i32, key: &str) -> Row {
+        Row { kind: 1, index, key: key.into(), title: format!("Server {index}").into(),
+            ..Default::default() }
+    }
+
+    #[test]
+    fn ping_updates_keep_model_and_other_rows() {
+        let original = vec![Row { kind: 0, key: "fav".into(), ..Default::default() },
+            server(7, "fav"), server(7, ""), server(8, "")];
+        let model = ModelRc::new(VecModel::from(original.clone()));
+        let mut next = original.clone();
+        // Frequent updates must retain the model and update both instances.
+        for delay in 1..=100 {
+            for i in [1, 2] {
+                next[i].ping = delay.to_string().into();
+                next[i].ping_state = 1;
+            }
+            assert!(patch_server_rows(&model, &next));
+            assert_eq!(model.row_data(1).unwrap().ping, next[1].ping);
+            assert_eq!(model.row_data(2).unwrap().ping, next[2].ping);
+            assert!(model.row_data(3).unwrap() == original[3]);
+        }
+    }
+
+    #[test]
+    fn changed_membership_requires_rebuild_without_partial_mutation() {
+        let original = vec![server(1, ""), server(2, "")];
+        let model = ModelRc::new(VecModel::from(original.clone()));
+        let mut next = original.clone();
+        next[0].ping = "42".into();
+        next[1].index = 3;
+        assert!(!patch_server_rows(&model, &next));
+        assert!(model.row_data(0).unwrap() == original[0]);
+        assert!(!patch_server_rows(&model, &next[..1]));
+    }
+}
+
 fn short_proto(p: &Profile) -> &'static str {
+    if p.xray_outbound.as_ref().is_some_and(|v| v["streamSettings"]["network"]=="xhttp") {return "XHTTP";}
     match &p.proto {
         Proto::Vless(v) => match v.security {
             Security::Reality { .. } => "Reality",
@@ -1619,12 +1716,18 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
             }
             None => app.rules.clone(),
         };
-        let (cfg, errors) = build_config(&profile, &settings, &rules);
+        let (mut cfg, errors) = build_config(&profile, &settings, &rules);
+        let sidecar = if foxray::xray::enabled(&profile) {
+            let exe=foxray::xray::path(&app.store.dir).ok_or("Ядро Xray не найдено. Поместите его в xray-core рядом с sing-box.")?;
+            let core=foxray::xray::start(&exe,std::slice::from_ref(&profile))?;
+            foxray::xray::configure_tun(&mut cfg,core.singbox_outbound(),&exe)?;
+            Some(core)
+        } else {None};
         for e in errors {
             push_log(app, format!("foxray: пропущено в списках — {e}"));
         }
-        Ok((singbox, app.store.config_path(), settings, profile.server, cfg))
-    }).and_then(|(singbox, config_path, settings, server, cfg)| {
+        Ok((singbox, app.store.config_path(), settings, profile.server, cfg, sidecar))
+    }).and_then(|(singbox, config_path, settings, server, cfg, sidecar)| {
         std::fs::write(&config_path, serde_json::to_string_pretty(&cfg).unwrap())
             .map_err(|e| format!("Не удалось записать config.json: {e}"))?;
         let guard = if arm_guard {
@@ -1632,12 +1735,12 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
         } else {
             None
         };
-        Ok((singbox, config_path, settings, server, guard))
+        Ok((singbox, config_path, settings, server, guard, sidecar))
     });
     refresh_rules(ui);
     refresh_home(ui);
 
-    let (singbox, config_path, settings, server, guard) = match prepared {
+    let (singbox, config_path, settings, server, guard, sidecar) = match prepared {
         Ok(x) => x,
         Err(e) => {
             if apply_rules {
@@ -1703,7 +1806,7 @@ fn connect_impl(ui: &AppWindow, apply_rules: bool) {
     match result {
         Ok(r) => {
             with_app(|app| {
-                app.runner = Some(r);
+                app.runner = Some(r.with_xray(sidecar));
                 app.conns.api_port = api_port;
             });
             reset_speed(ui);
@@ -1809,6 +1912,11 @@ fn on_runner_event(weak: Weak<AppWindow>, run_id: u64, ev: Event) {
                 });
             }
             Event::Stats { down_total, up_total, conns, list } => {
+                let xray_failed=with_app(|app| app.runner.as_mut().is_some_and(|r| r.xray_failed()));
+                if xray_failed {
+                    with_app(|app|app.log.system(LogKind::Error,"Xray","Ядро Xray завершилось. Туннель сохранён, переподключитесь.".into()));
+                    show_toast(&ui,"Xray завершился; переподключитесь");
+                }
                 let zap = conns::ZapMatch::current();
                 ui.set_conns(conns_text(conns).into());
                 with_app(|app| {
@@ -1963,6 +2071,9 @@ fn setup_editor(ui: &AppWindow) {
     let w = ui.as_weak();
     ui.on_edit_server(move |i| {
         let ui = w.unwrap();
+        if with_app(|app|app.profiles.get(i as usize).is_some_and(|p| p.xray_outbound.is_some())) {
+            show_toast(&ui,"Нативные параметры Xray сохраняются из подписки. Редактирование обычной ссылки недоступно.");return;
+        }
         let st = with_app(|app| app.profiles.get(i as usize).map(|p| edit::EditState::from_profile(i as usize, p)));
         if let Some(st) = st {
             open_editor(&ui, st);
@@ -2012,7 +2123,8 @@ fn setup_editor(ui: &AppWindow) {
         let ui = w.unwrap();
         let res = with_app(|app| {
             let st = app.edit.clone()?;
-            Some(st.build().map(|p| {
+            Some(st.build().map(|mut p| {
+                if let Some(old)=st.index.and_then(|i|app.profiles.get(i)) {p.prefer_xray=old.prefer_xray && matches!(&p.proto, Proto::Vless(_));}
                 let name = p.name.clone();
                 match st.index {
                     Some(i) if i < app.profiles.len() => app.profiles[i] = p,

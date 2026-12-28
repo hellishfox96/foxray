@@ -31,6 +31,10 @@ pub struct Profile {
     /// Из какой подписки пришёл сервер (None — добавлен вручную).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sub: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xray_outbound: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub prefer_xray: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -88,6 +92,8 @@ pub struct Hysteria2 {
 }
 
 /// Разобрать одну ссылку.
+fn is_false(value: &bool) -> bool { !*value }
+
 pub fn parse(link: &str) -> Result<Profile, LinkError> {
     let link = link.trim();
     let scheme = link.split("://").next().unwrap_or("").to_ascii_lowercase();
@@ -222,6 +228,8 @@ fn parse_vless(link: &str) -> Result<Profile, LinkError> {
         port,
         proto: Proto::Vless(Vless { uuid: p.userinfo, flow, security, transport }),
         sub: None,
+        xray_outbound: None,
+        prefer_xray: false,
     })
 }
 
@@ -275,6 +283,8 @@ fn parse_hy2(link: &str) -> Result<Profile, LinkError> {
             down_mbps: mbps("downmbps")?,
         }),
         sub: None,
+        xray_outbound: None,
+        prefer_xray: false,
     })
 }
 

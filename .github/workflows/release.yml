@@ -17,6 +17,9 @@ permissions:
 
 env:
   SINGBOX: "1.14.10"
+  XRAY: "26.12.22"
+  XRAY_WINDOWS_SHA256: "911102b2e68f91e38c44a54081657c25c586a1f4119a809b68e24c2e382a369d"
+  XRAY_LINUX_SHA256: "70d9c5eaee8950b117c1a00ee118ae1e65d3bfd4217c7447a4b37b0cb9d7d34e"
 
 jobs:
   windows:
@@ -45,6 +48,11 @@ jobs:
           Get-ChildItem sb -Recurse -Include sing-box.exe, *.dll | Copy-Item -Destination dist/Foxray/
           Get-ChildItem sb -Recurse -Filter LICENSE | Select-Object -First 1 | Copy-Item -Destination "dist/Foxray/sing-box LICENSE.txt"
           Copy-Item "dist-files/Прочти меня.txt" dist/Foxray/
+          Invoke-WebRequest "https://github.com/XTLS/Xray-core/releases/download/v$env:XRAY/Xray-windows-64.zip" -OutFile xr.zip
+          if ((Get-FileHash xr.zip -Algorithm SHA256).Hash -ine $env:XRAY_WINDOWS_SHA256) { throw "Xray SHA256 mismatch" }
+          Expand-Archive xr.zip -DestinationPath xr
+          New-Item -ItemType Directory -Force dist/Foxray/xray-core | Out-Null
+          foreach ($f in @('xray.exe','LICENSE','geoip.dat','geosite.dat')) { Copy-Item -LiteralPath "xr/$f" -Destination "dist/Foxray/xray-core/$f" }
           Compress-Archive -Path dist/Foxray -DestinationPath "dist/Foxray-$v-windows-x64.zip"
       - name: Что нового (из CHANGELOG.md)
         if: startsWith(github.ref, 'refs/tags/')
@@ -89,7 +97,12 @@ jobs:
           cp sb/LICENSE "$out/sing-box LICENSE.txt"
           cp ui/icon.png "$out/foxray.png"
           cp dist-files/linux/* "$out/"
-          chmod +x "$out/foxray" "$out/sing-box" "$out/install-menu.sh"
+          chmod +x "$out/foxray" "$out/sing-box"
+          curl -sSLf -o xr.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY}/Xray-linux-64.zip"
+          printf '%s  xr.zip\n' "$XRAY_LINUX_SHA256" | sha256sum -c -
+          mkdir -p "$out/xray-core"
+          unzip -j xr.zip xray LICENSE geoip.dat geosite.dat -d "$out/xray-core"
+          chmod +x "$out/xray-core/xray"
           tar -czf "dist/Foxray-${v}-linux-x86_64.tar.gz" -C dist foxray
       - name: Что нового (из CHANGELOG.md)
         if: startsWith(github.ref, 'refs/tags/')

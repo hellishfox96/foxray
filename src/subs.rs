@@ -116,33 +116,81 @@ pub fn new_hwid() -> String {
 /// Скачать и разобрать подписку. Профили помечаются url подписки.
 pub fn fetch(sub: &Subscription, dev: &Device) -> Result<Fetched, String> {
     let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(15)).build();
-    let mut last: Option<Result<Fetched, String>> = None;
-    for ua in AGENTS {
-        let res = fetch_as(&agent, sub, ua, dev);
-        match &res {
-            // Хотя бы один настоящий сервер — берём (заглушки выбрасываем).
-            Ok((list, _, _)) if list.iter().any(|p| !is_stub(p)) => {
-                let (list, errors, meta) = res.unwrap();
-                return Ok((list.into_iter().filter(|p| !is_stub(p)).collect(), errors, meta));
-            }
-            // Нет связи — другой User-Agent не поможет (а отказ панели по коду ответа — может).
-            Err(e) if e.starts_with("не удалось скачать") && !e.contains("status code") => return res,
-            _ => {}
-        }
-        if last.is_none() {
-            last = Some(res);
-        }
+    try_agents(|ua| fetch_as(&agent, sub, ua, dev)).map_err(|e| e.message())
+}
+
+#[derive(Debug)]
+enum FetchFailure {
+    Http(u16),
+    Transport,
+    Content(String),
+    Stub,
+}
+
+impl FetchFailure {
+    fn priority(&self) -> u8 {
+        match self { Self::Http(_) => 0, Self::Transport => 1, Self::Content(_) => 2, Self::Stub => 3 }
     }
-    match last.unwrap() {
-        Ok((list, _, _)) if list.iter().all(is_stub) => Err(format!(
-            "панель не отдала серверы — вместо них заглушка «{}». Возможно, подписка привязана к устройствам (HWID) или к определённому приложению",
-            list.first().map(|p| p.name.trim().to_string()).unwrap_or_default()
-        )),
-        other => other,
+
+    fn message(self) -> String {
+        match self {
+            Self::Http(code) => format!("Не удалось скачать подписку: HTTP {code}"),
+            Self::Transport => "Не удалось соединиться с сервером подписки (сеть, DNS или TLS)".into(),
+            Self::Content(e) => e,
+            Self::Stub => "Сервер подписки ответил (HTTP 200), но вернул только заглушки. Проверьте статус подписки и привязку устройства (HWID).".into(),
+        }
     }
 }
 
-fn fetch_as(agent: &ureq::Agent, sub: &Subscription, ua: &str, dev: &Device) -> Result<Fetched, String> {
+fn try_agents(mut request: impl FnMut(&str) -> Result<Fetched, FetchFailure>) -> Result<Fetched, FetchFailure> {
+    let mut best: Option<FetchFailure> = None;
+    for ua in AGENTS {
+        let failure = match request(ua) {
+            Ok((list, errors, meta)) if list.iter().any(|p| !is_stub(p)) =>
+                return Ok((list.into_iter().filter(|p| !is_stub(p)).collect(), errors, meta)),
+            Ok(_) => FetchFailure::Stub,
+            Err(e) => e,
+        };
+        let stop = matches!(failure, FetchFailure::Transport);
+        if best.as_ref().is_none_or(|old| failure.priority() > old.priority()) {
+            best = Some(failure);
+        }
+        if stop { break; }
+    }
+    Err(best.expect("at least one user agent"))
+}
+
+/// Recognize placeholder-only native responses before strict outbound validation.
+fn native_only_stubs(body: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(body) else { return false };
+    let configs: Vec<_> = match &v { serde_json::Value::Array(a) => a.iter().collect(), o => vec![o] };
+    let mut found = false;
+    for cfg in configs {
+        for ob in field(cfg, "outbounds").as_array().into_iter().flatten() {
+            let settings = field(ob, "settings");
+            let addresses: Vec<_> = match text(ob, "protocol").as_deref() {
+                Some("freedom" | "blackhole" | "loopback") => continue,
+                Some("vless") => match field(settings, "vnext").as_array() {
+                    Some(a) => a.iter().map(|p| field(p, "address").as_str()).collect(),
+                    None => vec![field(settings, "address").as_str()],
+                },
+                Some("hysteria") => vec![field(settings, "address").as_str()],
+                _ => return false,
+            };
+            if addresses.is_empty() { return false; }
+            for address in addresses {
+                let Some(address) = address else { return false };
+                if !matches!(address.trim(), "0.0.0.0" | "127.0.0.1" | "::" | "localhost" | "") {
+                    return false;
+                }
+                found = true;
+            }
+        }
+    }
+    found
+}
+
+fn fetch_as(agent: &ureq::Agent, sub: &Subscription, ua: &str, dev: &Device) -> Result<Fetched, FetchFailure> {
     let mut req = agent.get(&sub.url).set("User-Agent", ua).set("Accept", "*/*");
     if !dev.hwid.is_empty() {
         req = req
@@ -151,36 +199,31 @@ fn fetch_as(agent: &ureq::Agent, sub: &Subscription, ua: &str, dev: &Device) -> 
             .set("x-ver-os", &Device::os_version())
             .set("x-device-model", &Device::model());
     }
-    let resp = req.call().map_err(|e| format!("не удалось скачать: {e}"))?;
+    let resp = req.call().map_err(|e| match e {
+        ureq::Error::Status(code, _) => FetchFailure::Http(code),
+        ureq::Error::Transport(_) => FetchFailure::Transport,
+    })?;
     let meta = Meta {
         title: resp.header("profile-title").and_then(profile_title),
         expire: resp.header("subscription-userinfo").and_then(userinfo_expire),
     };
     let body = resp
         .into_string()
-        .map_err(|e| format!("не удалось прочитать ответ: {e}"))?;
+        .map_err(|_| FetchFailure::Content("Не удалось прочитать ответ сервера".into()))?;
     // Remnawave и др. часто отдают не ссылки, а готовые конфиги Xray (JSON) — берём из них серверы.
     let t = body.trim_start();
-    let text = if t.starts_with('[') || t.starts_with('{') {
-        xray_json_links(t).ok_or("в подписке конфиг Xray (JSON), но серверов VLESS в нём нет")?
+    let (mut list, error_count) = if t.starts_with('[') || t.starts_with('{') {
+        if native_only_stubs(t) { return Err(FetchFailure::Stub); }
+        native_xray_profiles(t).ok_or_else(|| FetchFailure::Content("В ответе нет поддерживаемых Xray-профилей".into()))?
     } else {
-        decode_body(&body)
+        let (list, errors) = parse_many(&decode_body(&body));
+        (list, errors.len())
     };
-    let (mut list, errors) = parse_many(&text);
-    if list.is_empty() {
-        return Err(if errors.is_empty() {
-            "в подписке нет серверов".into()
-        } else {
-            // Коротко: в ошибке может оказаться кусок подписки (ключи) — в журнал его целиком не пишем.
-            let e = errors[0].1.to_string();
-            let short: String = e.chars().take(80).collect();
-            format!("ни одна ссылка не подошла (первая ошибка: {short}{})", if e.chars().count() > 80 { "…" } else { "" })
-        });
-    }
+    if list.is_empty() { return Err(FetchFailure::Content("В подписке нет поддерживаемых серверов".into())); }
     for p in &mut list {
         p.sub = Some(sub.url.clone());
     }
-    Ok((list, errors.len(), meta))
+    Ok((list, error_count, meta))
 }
 
 /// profile-title: «ASB Studio» или «base64:QVNCIFN0dWRpbw==».
@@ -266,6 +309,48 @@ pub fn xray_json_links(body: &str) -> Option<String> {
         }
     }
     (!lines.is_empty()).then(|| lines.join("\n"))
+}
+
+/// Preserve each supported native outbound, rather than flattening its TLS
+/// settings into a lossy URL. Provider-side inbounds/routing are not executed.
+pub fn native_xray_profiles(body: &str) -> Option<(Vec<Profile>, usize)> {
+    let v: serde_json::Value=serde_json::from_str(body).ok()?;
+    let cfgs: Vec<&serde_json::Value>=match &v {serde_json::Value::Array(a)=>a.iter().collect(),o=>vec![o]};
+    let mut list=Vec::<Profile>::new();
+    let mut skipped=0;
+    for (ci,cfg) in cfgs.iter().enumerate() {
+        let remarks=text(cfg,"remarks").unwrap_or_else(||format!("Сервер {}",ci+1));
+        let mut n=0;
+        for ob in field(cfg,"outbounds").as_array().into_iter().flatten() {
+            if !matches!(text(ob,"protocol").as_deref(),Some("vless"|"hysteria")) {
+                if text(ob,"protocol").as_deref().is_some_and(|p|!matches!(p,"freedom"|"blackhole"|"loopback")) {skipped+=1;}
+                continue;
+            }
+            n+=1;
+            let Ok(raw)=crate::xray::validate_native(ob) else {skipped+=1;continue;};
+            // For a native XHTTP outbound the legacy display model uses TCP;
+            // it is never used for transport or editing this native profile.
+            let mut display=raw.clone();
+            if display["streamSettings"]["network"]=="xhttp" {display["streamSettings"]["network"]=serde_json::json!("tcp");}
+            let mut p=if raw["protocol"]=="hysteria" {
+                let s=&raw["settings"];let ss=&raw["streamSettings"];let tls=&ss["tlsSettings"];
+                Profile {name:String::new(),server:s["address"].as_str().unwrap().into(),port:s["port"].as_u64().unwrap() as u16,
+                    proto:crate::link::Proto::Hysteria2(crate::link::Hysteria2 {
+                        password:ss["hysteriaSettings"]["auth"].as_str().unwrap().into(),
+                        sni:tls["serverName"].as_str().map(String::from),insecure:false,
+                        obfs_password:ss["finalmask"]["udp"].as_array().and_then(|a|a.first()).and_then(|m|m["settings"]["password"].as_str()).map(String::from),
+                        port_hopping:Vec::new(),up_mbps:None,down_mbps:None,
+                    }),sub:None,xray_outbound:None,prefer_xray:false}
+            }else{
+                let Some(link)=vless_link(&display) else {skipped+=1;continue;};
+                let Ok(p)=crate::parse(&link) else {skipped+=1;continue;};p
+            };
+            p.name=if n==1 {remarks.clone()} else {format!("{remarks} · {n}")};
+            p.xray_outbound=Some(raw);
+            if !list.iter().any(|o| o.xray_outbound==p.xray_outbound) {list.push(p);}
+        }
+    }
+    Some((list,skipped))
 }
 
 /// Outbound VLESS из конфига Xray → ссылка vless:// (без имени).
@@ -398,6 +483,38 @@ mod tests {
     fn stub_detected() {
         let (list, _) = parse_many("vless://00000000-0000-0000-0000-000000000000@0.0.0.0:1?security=none#x");
         assert!(list.iter().all(is_stub));
+    }
+
+    #[test]
+    fn stub_response_beats_earlier_404() {
+        let result = try_agents(|ua| if ua == AGENTS[1] {
+            Err(FetchFailure::Stub)
+        } else {
+            Err(FetchFailure::Http(404))
+        });
+        assert!(matches!(result, Err(FetchFailure::Stub)));
+    }
+
+    #[test]
+    fn native_stubs_detected_before_validation() {
+        let body = r#"[{"outbounds":[{"protocol":"vless","settings":{"vnext":[{"address":"0.0.0.0"}]}},{"protocol":"freedom"}]},
+            {"outbounds":[{"protocol":"vless","settings":{"address":"127.0.0.1"}},{"protocol":"blackhole"}]}]"#;
+        assert!(native_only_stubs(body));
+        assert!(!native_only_stubs(&body.replace("127.0.0.1", "example.com")));
+        assert!(!native_only_stubs("[]"));
+    }
+
+    #[test]
+    fn valid_response_after_404_and_stub_wins() {
+        let result = try_agents(|ua| match ua {
+            a if a == AGENTS[0] => Err(FetchFailure::Http(404)),
+            a if a == AGENTS[1] => Err(FetchFailure::Stub),
+            _ => {
+                let (list, _) = parse_many("vless://11111111-2222-3333-4444-555555555555@example.com:443?security=none#test");
+                Ok((list, 0, Meta::default()))
+            }
+        }).unwrap();
+        assert_eq!(result.0.len(), 1);
     }
 
     #[test]

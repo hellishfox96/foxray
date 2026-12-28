@@ -4,11 +4,16 @@ import { ScrollView } from "std-widgets.slint";
 // Данные из Rust
 // =====================================================================
 
+export struct DiagnosticRow { title: string, detail: string, status: int }
+
 export struct Row {
     kind: int,          // 0 — заголовок группы, 1 — сервер
     title: string,
     sub: string,
     badge: string,
+    xray: bool,
+    native-xray: bool,
+    can-xray: bool,
     ping: string,
     ping-state: int,    // 0 нет, 1 быстро, 2 медленно, 3 недоступен, 4 проверка
     selected: bool,
@@ -467,7 +472,7 @@ component IRow inherits Rectangle {
                 width: 28px;
                 height: 28px;
                 border-radius: 8px;
-                background: root.tint.with-alpha(0.14);
+                background: root.flag.width > 0 ? transparent : root.tint.with-alpha(0.14);
                 if root.flag.width > 0: CountryFlag { source: root.flag; width: 24px; height: 20px; }
                 if root.flag.width == 0: Icon { width: 14px; height: 14px; commands: root.icon; tint: root.tint; }
             }
@@ -1338,6 +1343,8 @@ component ServerRow inherits Rectangle {
     callback rename(string);
     callback copy-link();
     callback open-editor();
+    callback diagnostics();
+    callback toggle-xray();
     callback remove();
     callback toggle-fav();
     property <length> menu-x;
@@ -1427,8 +1434,10 @@ component ServerRow inherits Rectangle {
         }
         // «⋮» выезжает при наведении и отодвигает пинг влево.
         Rectangle {
-            width: ta.has-hover ? 26px : 0px;
-            animate width { duration: 120ms; easing: ease-out; }
+            // Keep the hit target and ping badge geometry stable while hovering.
+            width: 26px;
+            opacity: ta.has-hover ? 1 : 0;
+            animate opacity { duration: 120ms; easing: ease-out; }
             clip: true;
             Rectangle {
                 x: 0px;
@@ -1456,7 +1465,9 @@ component ServerRow inherits Rectangle {
                 padding: 4px;
                 MenuRow { text: root.info.fav ? "Убрать из избранного" : "В избранное"; icon: Icons.star; clicked => { root.toggle-fav(); } }
                 MenuRow { text: "Изменить…"; icon: Icons.edit; clicked => { root.open-editor(); } }
-                MenuRow { text: "Копировать ссылку"; icon: Icons.copy; clicked => { root.copy-link(); } }
+                MenuRow { text: "Диагностика"; icon: Icons.shield; clicked => { root.diagnostics(); } }
+                if root.info.can-xray: MenuRow { text: root.info.xray ? "Ядро: sing-box" : "Ядро: Xray"; icon: Icons.shield; clicked => { root.toggle-xray(); } }
+                MenuRow { text: root.info.native-xray ? "Копировать Xray JSON" : "Копировать ссылку"; icon: Icons.copy; clicked => { root.copy-link(); } }
                 MenuRow { text: "Удалить"; icon: Icons.trash; danger: true; clicked => { root.remove(); } }
             }
         }
@@ -1756,6 +1767,23 @@ export component AppWindow inherits Window {
     in property <[FieldItem]> edit-fields;
     in property <string> edit-error;
     callback edit-server(int);
+    in property <[DiagnosticRow]> diagnostic-rows;
+    in property <string> diagnostic-name;
+    in property <string> diagnostic-message;
+    in property <bool> diagnostic-running: false;
+    in property <bool> diagnostic-can-fingerprint: false;
+    in property <bool> diagnostic-can-dns: false;
+    callback open-diagnostics(int);
+    callback toggle-xray(int);
+    callback repeat-diagnostics();
+    callback cancel-diagnostics();
+    callback close-diagnostics();
+    callback apply-diagnostic-fingerprint();
+    callback apply-diagnostic-dns();
+    private property <bool> diagnostics-page-open: root.tab == 1 && root.servers-view == 2;
+    changed diagnostics-page-open => {
+        if (!root.diagnostics-page-open) { root.close-diagnostics(); }
+    }
     callback new-server();
     callback set-edit-proto(int);
     callback edit-field(int, string);
@@ -1896,6 +1924,11 @@ export component AppWindow inherits Window {
     in property <string> update-latest;       // новая версия («» — нет)
     in property <string> update-checked;      // «проверено 5 мин назад»
     in property <[ReleaseRow]> releases;
+    in property <bool> linux-integration;
+    in property <bool> packages-busy;
+    in property <string> integration-note;
+    callback install-shortcut();
+    callback install-packages();
     callback open-update();
     in property <int> zapret-test-pos;
     in property <int> zapret-test-total;
@@ -1970,6 +2003,8 @@ export component AppWindow inherits Window {
             // ---------- Главная ----------
             if root.tab == 0 && root.home-view == 0: Page {
  home-scroll := ScrollView {
+                horizontal-scrollbar-policy: always-off;
+                content-width: self.visible-width;
  VerticalLayout {
                 width: home-scroll.visible-width;
                 alignment: start;
@@ -2626,6 +2661,8 @@ export component AppWindow inherits Window {
                                     }
                                     copy-link => { root.copy-link(r.index); }
                                     open-editor => { root.edit-server(r.index); }
+                                    diagnostics => { root.open-diagnostics(r.index); }
+                                    toggle-xray => { root.toggle-xray(r.index); }
                                     remove => { root.remove-server(r.index); }
                                     toggle-fav => { root.toggle-fav(r.index); }
                                 }
@@ -2715,6 +2752,61 @@ export component AppWindow inherits Window {
             }
 
             // ---------- Правила: все списки ----------
+            // Диагностика одного выбранного сервера.
+            if root.tab == 1 && root.servers-view == 2: Page {
+                VerticalLayout {
+                    padding: 16px;
+                    padding-top: 8px;
+                    spacing: 10px;
+                    Back { text: "Серверы"; clicked => { root.servers-view = 0; } }
+                    Text { text: "Диагностика"; font-size: 21px; font-weight: 700; color: Theme.text; }
+                    Text { text: root.diagnostic-name; color: Theme.muted; font-size: 13px; wrap: word-wrap; }
+                    StatusNote { text: root.diagnostic-message; bad: false; }
+                    ScrollView {
+                        vertical-stretch: 1;
+                        VerticalLayout {
+                            alignment: start;
+                            spacing: 8px;
+                            padding-right: 5px;
+                            for r in root.diagnostic-rows: Card {
+                                height: max(72px, diag-content.preferred-height + 16px);
+                                diag-content := VerticalLayout {
+                                    padding: 10px;
+                                    spacing: 4px;
+                                    HorizontalLayout {
+                                        spacing: 8px;
+                                        Text {
+                                            text: r.status == 1 ? "✓" : r.status == 2 ? "×" : r.status == 3 ? "!" : r.status == 4 ? "○" : "…";
+                                            color: r.status == 1 ? #53c998 : r.status == 2 ? #ef7777 : r.status == 3 ? #e4b75e : Theme.muted;
+                                            font-size: 16px;
+                                            width: 20px;
+                                        }
+                                        Text { text: r.title; color: Theme.text; font-size: 13px; font-weight: 600; horizontal-stretch: 1; wrap: word-wrap; }
+                                    }
+                                    Text { text: r.detail; color: Theme.muted; font-size: 12px; wrap: word-wrap; }
+                                }
+                            }
+                            if root.diagnostic-can-fingerprint: Button2 {
+                                text: "Применить Firefox"; icon: Icons.check; primary: true;
+                                available: !root.diagnostic-running;
+                                clicked => { root.apply-diagnostic-fingerprint(); }
+                            }
+                            if root.diagnostic-can-dns: Button2 {
+                                text: "Использовать штатный DNS"; icon: Icons.dns;
+                                available: !root.diagnostic-running;
+                                clicked => { root.apply-diagnostic-dns(); }
+                            }
+                        }
+                    }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        Button2 { text: root.diagnostic-running ? "Остановить" : "Повторить"; icon: Icons.refresh; primary: true; horizontal-stretch: 1;
+                            clicked => { if root.diagnostic-running { root.cancel-diagnostics(); } else { root.repeat-diagnostics(); } }
+                        }
+                    }
+                }
+            }
+
             if root.tab == 2 && root.rules-view == 0: Page {
  VerticalLayout {
                 padding: 16px;
@@ -3034,6 +3126,28 @@ export component AppWindow inherits Window {
                             }
                         }
                         if root.settings-message != "": StatusNote { text: root.settings-message; bad: true; }
+                    }
+
+                    if root.linux-integration: Group {
+                        Section { text: "LINUX"; }
+                        Card {
+                            VerticalLayout {
+                                IRow {
+                                    first: true; clickable: true; icon: Icons.power;
+                                    title: "Добавить в меню приложений";
+                                    clicked => { root.install-shortcut(); }
+                                    Chevron { }
+                                }
+                                IRow {
+                                    last: true; clickable: !root.packages-busy; icon: Icons.download;
+                                    title: "Установить зависимости";
+                                    subtitle: "Ubuntu и Debian";
+                                    clicked => { root.install-packages(); }
+                                    Chevron { }
+                                }
+                            }
+                        }
+                        if root.integration-note != "": StatusNote { text: root.integration-note; }
                     }
 
                     Group {

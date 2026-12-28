@@ -6,7 +6,7 @@ Foxray — VPN-клиент (VLESS Reality, Hysteria2) поверх sing-box
        tar -xzf Foxray-*-linux-x86_64.tar.gz -C ~/Programs
    Папка должна лежать на обычном диске Linux (не на флешке/разделе Windows),
    иначе sing-box не получит права на сеть.
-2. Запусти ./foxray (или сначала ./install-menu.sh — появится в меню приложений).
+2. Запусти ./foxray. В настройках, в разделе Linux, нажми «Добавить в меню приложений». Если перенесёшь папку, нажми ещё раз.
 3. При первом подключении система один раз спросит пароль. Foxray выдаёт
    sing-box право создать сетевой адаптер VPN (TUN) и ставит правило polkit,
    чтобы VPN мог направлять DNS через себя без пароля при каждом подключении
@@ -15,7 +15,7 @@ Foxray — VPN-клиент (VLESS Reality, Hysteria2) поверх sing-box
    Если окна с паролем нет — выполни в терминале из папки Foxray:
        sudo setcap cap_net_admin,cap_net_bind_service,cap_net_raw+ep ./sing-box
 
-Если программа не запускается — не хватает библиотек (обычно уже есть):
+В настройках → Linux можно проверить и установить библиотеки. Если окно не открывается из-за отсутствующих библиотек, выполни в терминале:
    Ubuntu/Debian: sudo apt install libgtk-3-0 libxdo3 libayatana-appindicator3-1
 
 Как подключиться
@@ -46,7 +46,7 @@ Foxray — VPN-клиент (VLESS Reality, Hysteria2) поверх sing-box
 Удаление
 1. «Настройки» → выключи «Запускать при входе в систему».
 2. Закрой Foxray (кнопка «Выход» в меню значка или в настройке «Закрыть»).
-3. Удали папку и, если запускал install-menu.sh,
+3. Удали папку и, если добавлял Foxray в меню,
    файл ~/.local/share/applications/foxray.desktop
 4. Правило DNS: sudo rm /etc/polkit-1/rules.d/49-foxray.rules
    (на старых системах — /etc/polkit-1/localauthority/50-local.d/49-foxray.pkla)

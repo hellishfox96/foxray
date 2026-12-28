@@ -38,3 +38,6 @@ Thumbs.db
 vpn-routes.json
 statistics.db*
 statistics-*.csv
+
+# Optional local Xray core distribution
+/xray-core/
